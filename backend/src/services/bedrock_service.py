@@ -198,6 +198,10 @@ def _split_prescription_clauses(ocr_text: str) -> list[str]:
             # Keep synthetic numbered prescriptions together with their Horario:/Caja lines
             clauses.append(chunk)
             continue
+        if any(normalize_text(chunk).startswith(hp) for hp in _HEADER_PATTERNS):
+            # Header lines ("Medico: Dr. X | Ced. Prof. ...") stay whole: their periods are abbreviations.
+            clauses.append(chunk)
+            continue
         # Further split inline free-text sentences (e.g., "Enalapril 10 mg cada 12 horas. Omeprazol 20 mg en ayunas")
         parts = [p.strip() for p in re.split(r"(?<=[.;])\s+(?=[A-ZÁÉÍÓÚÑ0-9])", chunk) if p.strip()]
         if len(parts) > 1:
