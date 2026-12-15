@@ -1,0 +1,519 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  CuidaVoz (Reto 3 Impacto Social - Hackathon AWS): Cuidador Autonomo de Medicacion por Voz y Vision.
+  Arquitectura 100% serverless: S3 + CloudFront, API Gateway HTTP API, Lambda Python 3.12,
+  DynamoDB, Amazon Textract, Amazon Bedrock, Amazon Polly, Amazon Transcribe,
+  EventBridge Scheduler, AWS Step Functions y Amazon SNS.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: cuidavoz
+    AllowedPattern: '^[a-z0-9-]+$'
+    Description: Prefijo en minusculas para nombrar los recursos AWS.
+  BedrockModelId:
+    Type: String
+    Default: us.amazon.nova-lite-v1:0
+    Description: ID o inference profile del modelo multimodal en Amazon Bedrock.
+  BedrockEmbedModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+    Description: Modelo de embeddings en Amazon Bedrock para recuperacion RAG.
+  PollyVoiceId:
+    Type: String
+    Default: Mia
+    Description: Voz en espanol de Amazon Polly (Mia o Lucia).
+  CaregiverEmail:
+    Type: String
+    Default: ''
+    Description: Correo electronico opcional del cuidador para suscribirlo a alertas SNS.
+  CodeBucket:
+    Type: String
+    Description: Bucket S3 donde deploy_aws.sh sube el paquete zip de backend/src.
+  CodeKey:
+    Type: String
+    Description: Clave del archivo zip de Lambda dentro de CodeBucket.
+
+Conditions:
+  HasCaregiverEmail: !Not [!Equals [!Ref CaregiverEmail, '']]
+
+Resources:
+  # ============================================================================
+  # 1. Amazon S3 (Media privado + Frontend estatico privado detras de CloudFront)
+  # ============================================================================
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-media-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  MediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt MediaBucket.Arn
+              - !Sub '${MediaBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-web-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${ProjectName}-oac-${AWS::Region}'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${ProjectName} Public Web App'
+        DefaultRootObject: index.html
+        HttpVersion: http2
+        Origins:
+          - Id: FrontendS3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !Ref FrontendOAC
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # CachingOptimized managed cache policy ID
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt FrontendBucket.Arn
+              - !Sub '${FrontendBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # ============================================================================
+  # 2. Amazon DynamoDB (3 tablas serverless PAY_PER_REQUEST)
+  # ============================================================================
+  PatientsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-patients'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: patient_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: patient_id
+          KeyType: HASH
+
+  MedicationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-medications'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: patient_id
+          AttributeType: S
+        - AttributeName: record_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: patient_id
+          KeyType: HASH
+        - AttributeName: record_key
+          KeyType: RANGE
+
+  DoseEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-dose-events'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: dose_id
+          AttributeType: S
+        - AttributeName: patient_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: dose_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: PatientIndex
+          KeySchema:
+            - AttributeName: patient_id
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # ============================================================================
+  # 3. Amazon SNS (Escalamiento automatico al cuidador)
+  # ============================================================================
+  CaregiverAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-caregiver-alerts'
+      DisplayName: CuidaVoz Alertas
+
+  CaregiverEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasCaregiverEmail
+    Properties:
+      TopicArn: !Ref CaregiverAlertsTopic
+      Protocol: email
+      Endpoint: !Ref CaregiverEmail
+
+  # ============================================================================
+  # 4. IAM Roles (Minimo privilegio, sin dependencias circulares)
+  # ============================================================================
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartCuidaVozStepFunction
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${ProjectName}-dose-workflow'
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CuidaVozAppPermissions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub '${MediaBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt PatientsTable.Arn
+                  - !GetAtt MedicationsTable.Arn
+                  - !GetAtt DoseEventsTable.Arn
+                  - !Sub '${DoseEventsTable.Arn}/index/*'
+              - Effect: Allow
+                Action:
+                  - textract:DetectDocumentText
+                  - polly:SynthesizeSpeech
+                  - transcribe:StartTranscriptionJob
+                  - transcribe:GetTranscriptionJob
+                  - translate:TranslateText
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource:
+                  - !Ref CaregiverAlertsTopic
+                  - '*'
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource: !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${ProjectName}-dose-workflow'
+              - Effect: Allow
+                Action:
+                  - scheduler:CreateSchedule
+                  - scheduler:UpdateSchedule
+                  - scheduler:DeleteSchedule
+                Resource: !Sub 'arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${ProjectName}-*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SchedulerRole.Arn
+
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeWorkflowLambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt WorkflowFunction.Arn
+
+  # ============================================================================
+  # 5. AWS Lambda Functions + AWS Step Functions State Machine
+  # ============================================================================
+  WorkflowFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-workflow'
+      Runtime: python3.12
+      Handler: src.handlers.workflow_handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          APP_MODE: aws
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_EMBED_MODEL_ID: !Ref BedrockEmbedModelId
+          POLLY_VOICE_ID: !Ref PollyVoiceId
+          S3_MEDIA_BUCKET: !Ref MediaBucket
+          PATIENTS_TABLE: !Ref PatientsTable
+          MEDICATIONS_TABLE: !Ref MedicationsTable
+          DOSE_EVENTS_TABLE: !Ref DoseEventsTable
+          SNS_TOPIC_ARN: !Ref CaregiverAlertsTopic
+
+  DoseEscalationStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${ProjectName}-dose-workflow'
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "CuidaVoz autonomous patient call and caregiver escalation workflow",
+          "StartAt": "TriggerPatientCall",
+          "States": {
+            "TriggerPatientCall": {
+              "Type": "Task",
+              "Resource": "${WorkflowFunction.Arn}",
+              "Parameters": {
+                "action": "TRIGGER_CALL",
+                "dose_id.$": "$.dose_id",
+                "waitSeconds.$": "$.waitSeconds",
+                "call_started_at.$": "$.call_started_at"
+              },
+              "ResultPath": "$.callResult",
+              "Next": "WaitForConfirmation"
+            },
+            "WaitForConfirmation": {
+              "Type": "Wait",
+              "SecondsPath": "$.waitSeconds",
+              "Next": "CheckDoseStatus"
+            },
+            "CheckDoseStatus": {
+              "Type": "Task",
+              "Resource": "${WorkflowFunction.Arn}",
+              "Parameters": {
+                "action": "CHECK_STATUS",
+                "dose_id.$": "$.dose_id"
+              },
+              "ResultPath": "$.checkResult",
+              "Next": "WasDoseConfirmed"
+            },
+            "WasDoseConfirmed": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.checkResult.confirmed",
+                  "BooleanEquals": true,
+                  "Next": "DoseConfirmedSuccess"
+                }
+              ],
+              "Default": "EscalateToCaregiver"
+            },
+            "DoseConfirmedSuccess": {
+              "Type": "Succeed"
+            },
+            "EscalateToCaregiver": {
+              "Type": "Task",
+              "Resource": "${WorkflowFunction.Arn}",
+              "Parameters": {
+                "action": "ESCALATE",
+                "dose_id.$": "$.dose_id",
+                "call_started_at.$": "$.call_started_at"
+              },
+              "End": true
+            }
+          }
+        }
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-api'
+      Runtime: python3.12
+      Handler: src.handlers.api_handler.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+      Environment:
+        Variables:
+          APP_MODE: aws
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_EMBED_MODEL_ID: !Ref BedrockEmbedModelId
+          POLLY_VOICE_ID: !Ref PollyVoiceId
+          S3_MEDIA_BUCKET: !Ref MediaBucket
+          PATIENTS_TABLE: !Ref PatientsTable
+          MEDICATIONS_TABLE: !Ref MedicationsTable
+          DOSE_EVENTS_TABLE: !Ref DoseEventsTable
+          SNS_TOPIC_ARN: !Ref CaregiverAlertsTopic
+          STEP_FUNCTION_ARN: !Ref DoseEscalationStateMachine
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerRole.Arn
+
+  # ============================================================================
+  # 6. Amazon API Gateway HTTP API v2
+  # ============================================================================
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${ProjectName}-http-api'
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization]
+
+  HttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  HttpApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: '$default'
+      Target: !Sub 'integrations/${HttpApiIntegration}'
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: '$default'
+      AutoDeploy: true
+
+  ApiFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*'
+
+Outputs:
+  PublicWebUrl:
+    Description: URL publica HTTPS de CuidaVoz en CloudFront (entregable del Hackathon)
+    Value: !Sub 'https://${FrontendDistribution.DomainName}'
+  ApiBaseUrl:
+    Description: URL base de API Gateway HTTP API
+    Value: !GetAtt HttpApi.ApiEndpoint
+  FrontendBucketName:
+    Description: Bucket S3 de archivos estaticos del frontend
+    Value: !Ref FrontendBucket
+  MediaBucketName:
+    Description: Bucket S3 privado de recetas y capturas
+    Value: !Ref MediaBucket
+  CloudFrontDistributionId:
+    Description: ID de distribucion CloudFront
+    Value: !Ref FrontendDistribution
+  StateMachineArn:
+    Description: ARN de la maquina de estados de AWS Step Functions
+    Value: !Ref DoseEscalationStateMachine
+  SnsTopicArn:
+    Description: ARN del topico Amazon SNS para alertas familiares
+    Value: !Ref CaregiverAlertsTopic

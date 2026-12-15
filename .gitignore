@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+backend/.venv/
+*.egg-info/
+
+# Local data & environment
+.env
+.env.local
+backend/local_data/
+*.zip
+.aws-sam/
+tmp/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+AGENTS.md
+CLAUDE.md
