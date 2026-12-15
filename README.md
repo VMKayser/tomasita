@@ -8,7 +8,7 @@
 
 > **Hackathon AWS desde Cero (Código Facilito + AWS) — Reto 3: Impacto Social**
 >
-> *Un chat de IA espera a que el usuario abra la app, suba una foto y pregunte. **Tomasita** sigue trabajando por su cuenta cuando nadie está mirando: consolida recetas de múltiples médicos, detecta cruces peligrosos, llama con voz cálida al adulto mayor a la hora exacta, verifica la caja correcta con la cámara y avisa automáticamente a la familia si no hay confirmación.*
+> *Un chat de IA responde y ahí termina. **Tomasita** protege al adulto mayor antes y después de la consulta: **frena automáticamente medicamentos peligrosos o incompletos**, **funciona sin fricción en celulares básicos (`360 px`)** y prepara con 1 clic una **Hoja para el médico** imprimible o lista para compartir, además de confirmar por voz, cámara y escalamiento familiar en AWS.*
 
 ---
 
@@ -25,25 +25,25 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>Panel Familiar / Cuidador</h3>
-      <p>Consolidación multi-médico, KPIs interactivos, visor estable de recetas, detección de cruces peligrosos y acceso directo al Guardián RAG.</p>
-      <img src="docs/screenshots/panel-cuidador.png" alt="Panel Familiar y Gestión de Recetas de Tomasita" width="100%" />
+      <h3>Panel del cuidador</h3>
+      <p>Consolidación multi-médico, revisión previa de recetas pegadas o fotografiadas, bloqueo de riesgos críticos, conteo unificado de alertas y acceso rápido a la <strong>Hoja para el médico</strong>.</p>
+      <img src="docs/screenshots/panel-cuidador.png" alt="Panel del cuidador de Tomasita" width="100%" />
     </td>
     <td width="50%" valign="top">
-      <h3>Guardián Clínico RAG (Prevención de Negligencias)</h3>
-      <p>Explica en Lectura Fácil para qué sirve cada medicina y detecta sobredosis, riesgos geriátricos AGS Beers 2023 y falta de gastroprotección con citas S3.</p>
-      <img src="docs/screenshots/auditoria-rag.png" alt="Guardián Clínico RAG de Tomasita detectando sobredosis y riesgos Beers" width="100%" />
+      <h3>Revisión de seguridad clínica</h3>
+      <p>Explica en lenguaje sencillo para qué sirve cada medicina y detecta sobredosis, riesgos geriátricos AGS Beers 2023 y dosis olvidadas sin jerga técnica en pantallas diarias.</p>
+      <img src="docs/screenshots/auditoria-rag.png" alt="Revisión de seguridad de Tomasita" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="65%" valign="top">
-      <h3>Historial Visual con Fotos S3 y Reporte Médico</h3>
-      <p>Registro fotográfico de verificaciones de caja con cámara y archivo de recetas respaldado en Amazon S3 y listo para imprimir en PDF.</p>
-      <img src="docs/screenshots/historial-fotos.png" alt="Historial visual con fotos verificadas de Tomasita" width="100%" />
+      <h3>Historial visual y Hoja para el médico</h3>
+      <p>Registro fotográfico cronológico de cajas verificadas, archivo de recetas e impresión limpia de la <strong>Hoja para el médico</strong> con copiado de resumen en texto.</p>
+      <img src="docs/screenshots/historial-fotos.png" alt="Historial visual con fotos verificadas y hoja para el médico de Tomasita" width="100%" />
     </td>
     <td width="35%" valign="top">
-      <h3>Modo Paciente ("Modo Abuela")</h3>
-      <p>Confirmación directa en 1 toque (sin obligación de hablar), "¿Para qué te sirve?", voz Polly, traducción instantánea y Alto Contraste.</p>
+      <h3>Modo Paciente</h3>
+      <p>Botón fijo de ayuda arriba, próxima toma prioritaria, <strong>Texto XL real (1,45×)</strong>, <strong>Alto Contraste</strong>, acceso del cuidador protegido con PIN (<code>1234</code>) y confirmación en 1 toque.</p>
       <img src="docs/screenshots/modo-paciente.png" alt="Modo Paciente accesible de Tomasita en vista móvil" width="100%" />
     </td>
   </tr>
@@ -63,23 +63,24 @@ Millones de adultos mayores y personas con discapacidad visual, auditiva, motriz
 | **Iniciativa** | Reactivo: espera a que el usuario abra el chat y pregunte | **Proactivo**: **EventBridge Scheduler + Step Functions** disparan la llamada a la hora exacta |
 | **Escalamiento familiar** | Ninguno: si el usuario no responde, no pasa nada | **Autónomo**: tras vencer la ventana sin confirmación, **Amazon SNS** avisa al cuidador |
 | **Memoria entre consultas** | Sesiones aisladas por foto | **Consolidación persistente** en **DynamoDB** entre Cardiología, Endocrinología, Traumatología, etc. |
-| **Seguridad visual** | Puede adivinar si ve una tableta blanca suelta | **Regla estricta**: rechaza pastillas sueltas (`UNCLEAR_LOOSE_PILL`) y exige mostrar la caja/blíster |
-| **Inclusión y barreras** | Interfaz estándar de chat de texto | **Modo Paciente** con `Atkinson Hyperlegible`, Lectura Fácil, Alto Contraste, voz **Polly** y **Translate** |
+| **Seguridad visual** | Puede adivinar si ve una tableta suelta o caja de otra dosis | **Regla estricta**: rechaza pastillas sueltas (`UNCLEAR_LOOSE_PILL`), cajas de otra dosis en mg (`MISMATCH`) o etiquetas sin mg (`DOSE_UNCONFIRMED`) |
+| **Bloqueo preventivo** | Entrega texto informativo y no detiene tomas riesgosas | **Freno clínico real**: medicinas con riesgo grave o datos incompletos quedan en `PENDING_REVIEW` / `ON_HOLD` sin llamadas hasta que el familiar las apruebe |
+| **Celular básico y consulta médica** | Solo texto web continuo | **360 px sin scroll horizontal** (`Lexend` sin cero tachado, tablas en tarjetas, Texto XL real `1,45×`) + **Hoja para el médico** imprimible en 1 clic |
 
 ---
 
 ## Casos de Uso Principales
 
-1. **Consolidación multi-médico y detección de cruces peligrosos:**
-   El cuidador sube fotos de recetas reales (con compresión inteligente en navegador) o prueba las 4 muestras sintéticas (**Cardiología**, **Endocrinología**, **Traumatología** y **Prueba de Negligencia / Sobredosis**). **Amazon Textract + Bedrock** extraen medicamentos, horarios y empaque en **Lectura Fácil**, y el motor farmacológico cruza todos los tratamientos activos para alertar conflictos como *Ibuprofeno + Losartán* o *Ibuprofeno + Ácido Acetilsalicílico*.
-2. **Guardián Clínico RAG (Propósito del tratamiento y prevención de negligencias médicas):**
-   Alimentado desde una base clínica de 15 documentos en **Amazon S3** (monografías farmacológicas + **Criterios AGS Beers® 2023** + **OMS Medicación sin Daño**), Tomasita explica en palabras sencillas **para qué sirve cada medicina** (tanto en el Panel Familiar como en Modo Paciente con audio Polly) y audita automáticamente dosis máximas geriátricas, fármacos de alto riesgo en ≥65 años (como *Diazepam* o *Ibuprofeno* en sobredosis de 3,200 mg/día), ausencia de gastroprotector IBP y duplicidades terapéuticas, citando los documentos `[KB-...]` y respondiendo preguntas clínicas interactivas.
-3. **Llamada autónoma proactiva, confirmación en 1 toque y voz opcional:**
-   Al llegar la hora programada (o al disparar la demo), **AWS Step Functions** pone la toma en estado `RINGING`. El adulto mayor puede confirmar **con un solo toque en un botón táctil gigante (sin obligación de hablar)**, o usar opcionalmente confirmación por voz con **Amazon Polly + Amazon Transcribe** (*"sí, ya la tomé"*, *"repite"* o *"ayuda"*).
-4. **Escalamiento automático a la familia vía Amazon SNS:**
-   Si vence el temporizador (`WaitForConfirmation`) sin confirmación —o si el adulto mayor toca *"Necesito ayuda"*— el flujo marca la toma como `ESCALATED` y publica una alerta real por **Amazon SNS** (Email / SMS + barra prioritaria en el Panel Cuidador).
-5. **Verificador visual con cámara, historial fotográfico en S3 e inclusión multilingüe:**
-   Antes de tomar la pastilla, el paciente apunta su cámara a la caja (o selecciona las 6 muestras rápidas: Losartán, Aspirina, Metformina, Ibuprofeno, Diazepam o Pastilla suelta). **Textract + Bedrock Multimodal** responden en pantalla y en voz alta (`MATCH`, `MISMATCH`, `UNCLEAR_LOOSE_PILL`) y guardan cada foto con URL estable en el historial S3. Además, el paciente traduce indicaciones y voz al instante (`ES`/`EN`/`PT`/`FR`) con **Amazon Translate + Polly**.
+1. **Consolidación multi-médico, pantalla de revisión previa y bloqueo de riesgos:**
+   Al pegar texto libre o subir una receta, Tomasita abre primero una **pantalla de revisión** (`/api/prescriptions/preview`) que señala qué no pudo leerse (`No pude leer: ...`) y jamás inventa médico, horario ni color de caja. Cualquier medicina con riesgo crítico (p. ej. sobredosis de Ibuprofeno 3,200 mg/día o criterio Beers con Diazepam) o duplicidad (*Losartán + Enalapril*) queda en pausa (`PENDING_REVIEW` / `ON_HOLD`) sin llamadas hasta aprobación explícita del cuidador.
+2. **Revisión de seguridad clínica (16 guías médicas verificadas y dosis olvidadas):**
+   Con base en **Criterios AGS Beers® 2023**, **OMS Medicación sin Daño** y fichas técnicas (incluyendo `KB-GUIDE-003` para dosis olvidadas), explica **para qué sirve cada medicina** y responde preguntas puntuales de forma breve sin tecnicismos en la interfaz diaria.
+3. **Verificación visual de dosis en mg, confirmación con ventana y deshacer:**
+   El verificador por cámara distingue concentraciones distintas del mismo fármaco (*Ibuprofeno 400 mg* vs *800 mg* → `MISMATCH`), bloquea confirmar tomas futuras fuera de ventana, registra autor y hora (`confirmed_by`), ofrece **Deshacer** (`/api/doses/{id}/undo-confirm`) y trata pautas *"si hay dolor"* como `AS_NEEDED` sin llamada automática.
+4. **Modo Paciente blindado y celular básico (`360 px`):**
+   Oculta controles de administración (`Cargar Demo`, `Reiniciar`) detrás de **Acceso cuidador** (PIN demo `1234`), mantiene arriba la barra fija **Necesito ayuda**, organiza el día en lista vertical con horarios humanos (*"8:00 de la mañana"*) y si la medicina está en pausa muestra **"Llamar a mi familiar"** como única acción principal.
+5. **Hoja para el médico lista para imprimir o copiar:**
+   Reúne en 1 hoja datos del paciente, adherencia del día, medicamentos activos/en pausa, alertas de seguridad, últimas verificaciones y líneas de notas para llevar a consulta PDF o copiar en texto plano por WhatsApp.
 
 ---
 
@@ -146,33 +147,33 @@ stateDiagram-v2
 ```text
 ├── backend/
 │   ├── knowledge_base/
-│   │   └── clinical_vademecum.json     # 15 documentos clínicos RAG (OMS + AGS Beers 2023 + AEMPS)
+│   │   └── clinical_vademecum.json     # 16 documentos clínicos RAG (OMS + AGS Beers 2023 + AEMPS + KB-GUIDE-003)
 │   ├── local_server.py                 # Servidor HTTP local (espejo de API Gateway)
 │   ├── requirements.txt                # Dependencia boto3 para modo AWS
 │   ├── sample_assets/                  # 10 imágenes sintéticas (4 recetas + 6 cajas/pastilla)
 │   ├── src/
-│   │   ├── api_core.py                 # Router, endpoints RAG (/api/rag/audit, /api/rag/ask) y orquestación
+│   │   ├── api_core.py                 # Router, /api/prescriptions/preview, hold/approve, undo-confirm y RAG
 │   │   ├── config.py                   # Configuración centralizada por variables de entorno
 │   │   ├── models.py                   # Modelos de dominio y serialización JSON
-│   │   ├── store.py                    # Abstracción dual: LocalJsonStore y DynamoDBStore
+│   │   ├── store.py                    # Abstracción dual: LocalJsonStore y DynamoDBStore con tolerancia de esquema
 │   │   ├── handlers/
 │   │   │   ├── api_handler.py          # Handler Lambda para API Gateway HTTP API v2
 │   │   │   └── workflow_handler.py     # Handler Lambda para AWS Step Functions
 │   │   └── services/                   # Adaptadores S3, Textract, Bedrock, RAG Clínico, Polly, Transcribe,
 │   │                                   # Translate, SNS, Connect, Scheduler y reglas de interacción
 │   └── tests/
-│       └── test_backend.py             # Suite de 10 pruebas unitarias y de flujo autónomo
+│       └── test_backend.py             # Suite de 19 pruebas unitarias, seguridad clínica y privacidad
 ├── docs/
 │   └── screenshots/                    # Capturas reales de interfaz desktop y móvil
 ├── frontend/
-│   ├── index.html                      # Declaración lang="es", text-scale y Atkinson Hyperlegible
+│   ├── index.html                      # Declaración lang="es", theme-color, text-scale y tipografía Lexend
 │   ├── public/samples/                 # Muestras visuales sintéticas accesibles en 1 clic
 │   └── src/
-│       ├── App.tsx                     # Estado global, polling, toasts y regiones aria-live
-│       ├── index.css                   # Sistema de diseño accesible, Alto Contraste y @media print
-│       ├── utils/                      # Síntesis/grabación de voz (Polly/MediaRecorder), compresión foto y colores
-│       └── components/                 # AccessibilityBar, CaregiverView, PatientView,
-│                                       # IncomingCallDialog, PillVerifierDialog, ArchitecturePanel
+│       ├── App.tsx                     # Estado global, toasts top-center popover, deshacer y regiones aria-live
+│       ├── index.css                   # Sistema WCAG AA/AAA, tarjetas móviles 360px, Texto XL em y @media print
+│       ├── utils/                      # formatters (hora humana/fecha), voz, compresión foto y colores de caja
+│       └── components/                 # AccessibilityBar (PIN), CaregiverView, CaregiverDialogs, DoctorSheet,
+│                                       # PatientView, IncomingCallDialog, PillVerifierDialog, ArchitecturePanel
 ├── infra/
 │   └── template.yaml                   # Plantilla CloudFormation completa (22 recursos AWS)
 ├── scripts/
@@ -212,7 +213,7 @@ Abre `http://localhost:5173` en tu navegador (o `http://localhost:5173/?view=pat
 ```bash
 python3 -m unittest discover -s backend/tests -v
 ```
-Cubre: cruce multi-receta (4 medicamentos, 2 alertas), auditoría clínica RAG (propósito, sobredosis 3,200 mg/día, Beers 2023 y citas `[KB-...]`), consulta `/api/rag/ask`, historial fotográfico estable, confirmación sin voz y con voz, timeout automático a `ESCALATED` + alerta SNS, los 3 veredictos del verificador visual, CRUD + reprogramación, traducción multilingüe y handlers de Lambda / Step Functions (`10/10 OK`).
+Cubre **19 casos automatizados (`19/19 OK`)**: revisión previa (`/api/prescriptions/preview`) sin inventar médico ni caja, bloqueo preventivo (`PENDING_REVIEW` / `ON_HOLD`) hasta aprobación explícita, cruce multi-receta (*Losartán + Enalapril* e *Ibuprofeno*), auditoría clínica (sobredosis `3,200 mg/día`, Beers 2023 y citas `[KB-...]`), respuestas cortas de 2 líneas para dosis olvidadas (`KB-GUIDE-003`), cámara estricta por mg (`400 mg` vs `800 mg` → `MISMATCH`), pautas *"si hay dolor"* (`AS_NEEDED` sin llamadas), validación de ventana + `Deshacer`, privacidad sin ID de proyecto ni `s3://` expuestos, y handlers Lambda / Step Functions.
 
 ---
 
@@ -244,13 +245,11 @@ Al finalizar, la terminal imprimirá tu **URL Pública HTTPS de CloudFront** (en
 
 ## Accesibilidad, Seguridad Clínica y Privacidad
 
-- **Accesibilidad Real (WCAG 2.2 AA/AAA):**
-  - Tipografía **Atkinson Hyperlegible** + **Plus Jakarta Sans**, `<meta name="text-scale" content="scale" />` y unidades `rem`/`em` sin fijar `font-size` en raíz para respetar la escala del sistema operativo.
-  - Landmarks semánticos (`<header>`, `<nav>`, `<main>`, `<footer>`), skip link, pestañas con soporte de teclado (`ArrowLeft`/`ArrowRight`/`Home`/`End`), tablas con `<caption>` y `<th scope="col">`, y regiones `aria-live` centralizadas.
-  - Modales nativos `<dialog>` con `.showModal()`, `overscroll-behavior: contain`, soporte de **Alto Contraste**, **Texto XL**, `@media (forced-colors: active)` y `@media (prefers-reduced-motion: no-preference)`.
-  - Transcripción visible de todo audio reproducido por voz y controles alternativos de voz, grabación y botón.
-- **Seguridad clínica en verificación visual:** Si el usuario muestra una pastilla blanca suelta sin empaque ni blíster legible, el verificador **rechaza la confirmación positiva** (`UNCLEAR_LOOSE_PILL`) y solicita mostrar la caja original o avisar a su familiar.
-- **Privacidad (regla del Hackathon):** Todos los nombres, folios, recetas y números incluidos son **100% sintéticos/ficticios** (*Doña Rosa Martínez - Ejemplo*). Nunca subas recetas reales con datos personales identificables.
+- **Accesibilidad Real (WCAG 2.2 AA/AAA y celulares básicos):**
+  - Tipografía **Lexend** (con dígito `0` claro sin barra diagonal que confunda dosis u horas) + **Plus Jakarta Sans**, `<meta name="text-scale" content="scale" />` y escalado real **Texto XL (`1,45em`)** sin cortes ni desbordamiento horizontal en pantallas desde `360 px`.
+  - Contraste verificado ≥ 4,5:1 en botones verdes (`#047857` en claro y `#34d399` con texto negro en Alto Contraste) y rojos (`#b91c1c` y `#991b1b`), tablas que se transforman automáticamente en tarjetas apiladas en móvil (`@container` + `@media`), y notificaciones superiores centradas (`popover="manual"`) que nunca tapan botones.
+- **Transparencia operativa en AWS:** En la pestaña **Arquitectura técnica (AWS)** se muestra con honestidad cuándo Textract, Translate, Transcribe o Bedrock operan en respaldo determinístico bajo restricciones de cuota del plan gratuito del proyecto AWS, mientras CloudFront, API Gateway, Lambda, S3, DynamoDB, Step Functions, EventBridge Scheduler, SNS y Polly corren en vivo (`us-east-2`), usando un perfil único compartido de demostración (`Doña Rosa`).
+- **Privacidad y seguridad:** Todos los nombres, folios, recetas y números incluidos son **100% sintéticos** y la API omite rutas internas S3 o identificadores del proyecto AWS.
 
 ---
 
