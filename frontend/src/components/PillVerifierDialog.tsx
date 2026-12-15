@@ -294,7 +294,7 @@ export const PillVerifierDialog: React.FC<PillVerifierDialogProps> = ({
                   Detectado: {result.detected_medication} · Confianza: {Math.round(result.confidence * 100)}%
                 </span>
                 <progress
-                  className="cuidavoz-progress"
+                  className="tomasita-progress"
                   max={100}
                   value={Math.round(result.confidence * 100)}
                   aria-label="Nivel de confianza del análisis visual"

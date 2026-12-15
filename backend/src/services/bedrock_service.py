@@ -266,7 +266,7 @@ def _rule_based_pill_verification(
                 f"Por seguridad, muéstrame la caja de {expected_name} o pide ayuda a tu familiar."
             ),
             "safety_note": (
-                "Regla de seguridad CuidaVoz: nunca validar tabletas blancas sueltas sin empaque o blíster legible."
+                "Regla de seguridad Tomasita: nunca validar tabletas blancas sueltas sin empaque o blíster legible."
             ),
         }
 

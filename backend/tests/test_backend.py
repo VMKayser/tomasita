@@ -1,4 +1,4 @@
-"""Comprehensive unit & workflow tests for CuidaVoz backend."""
+"""Comprehensive unit & workflow tests for Tomasita backend."""
 
 from __future__ import annotations
 
@@ -14,12 +14,12 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from src.api_core import CuidaVozApp  # noqa: E402
+from src.api_core import TomasitaApp  # noqa: E402
 from src.config import Settings  # noqa: E402
 from src.handlers import api_handler, workflow_handler  # noqa: E402
 
 
-class CuidaVozBackendTests(unittest.TestCase):
+class TomasitaBackendTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         os.environ["APP_MODE"] = "local"
@@ -28,7 +28,7 @@ class CuidaVozBackendTests(unittest.TestCase):
         api_handler._APP = None
         workflow_handler._APP = None
         self.settings = Settings.from_env()
-        self.app = CuidaVozApp(settings=self.settings)
+        self.app = TomasitaApp(settings=self.settings)
 
     def tearDown(self) -> None:
         api_handler._APP = None

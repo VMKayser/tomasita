@@ -1,1 +1,1 @@
-"""AWS Lambda handler package for CuidaVoz."""
+"""AWS Lambda handler package for Tomasita."""

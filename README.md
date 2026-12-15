@@ -1,4 +1,4 @@
-# CuidaVoz — Cuidador Autónomo de Medicación por Voz y Visión
+# Tomasita — Cuidador Autónomo de Medicación por Voz y Visión
 
 ![Reto 3: Impacto Social](https://img.shields.io/badge/Hackathon_AWS-Reto_3%3A_Impacto_Social-dc2626?style=for-the-badge)
 ![AWS Serverless](https://img.shields.io/badge/AWS_Serverless-10_Servicios-0f4c81?style=for-the-badge)
@@ -8,7 +8,7 @@
 
 > **Hackathon AWS desde Cero (Código Facilito + AWS) — Reto 3: Impacto Social**
 >
-> *Un chat de IA espera a que el usuario abra la app, suba una foto y pregunte. **CuidaVoz** sigue trabajando por su cuenta cuando nadie está mirando: consolida recetas de múltiples médicos, detecta cruces peligrosos, llama con voz cálida al adulto mayor a la hora exacta, verifica la caja correcta con la cámara y avisa automáticamente a la familia si no hay confirmación.*
+> *Un chat de IA espera a que el usuario abra la app, suba una foto y pregunte. **Tomasita** sigue trabajando por su cuenta cuando nadie está mirando: consolida recetas de múltiples médicos, detecta cruces peligrosos, llama con voz cálida al adulto mayor a la hora exacta, verifica la caja correcta con la cámara y avisa automáticamente a la familia si no hay confirmación.*
 
 ---
 
@@ -27,26 +27,26 @@
     <td width="66%" valign="top">
       <h3>Panel Familiar / Cuidador</h3>
       <p>Consolidación de recetas multi-médico, detección automática de interacciones, CRUD de tratamientos, reprogramación de horarios, reporte médico imprimible en PDF y telemetría AWS en vivo.</p>
-      <img src="docs/screenshots/panel-cuidador.png" alt="Panel Familiar y Gestión de Recetas de CuidaVoz" width="100%" />
+      <img src="docs/screenshots/panel-cuidador.png" alt="Panel Familiar y Gestión de Recetas de Tomasita" width="100%" />
     </td>
     <td width="34%" valign="top">
       <h3>Modo Paciente ("Modo Abuela")</h3>
       <p>Accesibilidad radical con 1 acción clara por pantalla, tipografía hiperlegible, Alto Contraste, traducción multilingüe, voz en español y botones táctiles gigantes.</p>
-      <img src="docs/screenshots/modo-paciente.png" alt="Modo Paciente accesible de CuidaVoz en vista móvil" width="100%" />
+      <img src="docs/screenshots/modo-paciente.png" alt="Modo Paciente accesible de Tomasita en vista móvil" width="100%" />
     </td>
   </tr>
 </table>
 
 ---
 
-## El Problema y Por Qué CuidaVoz No Es Otro Chat
+## El Problema y Por Qué Tomasita No Es Otro Chat
 
 Millones de adultos mayores y personas con discapacidad visual, auditiva, motriz o cognitiva abandonan o confunden sus tratamientos médicos porque:
 1. Cada especialista entrega una receta distinta en papel, con tecnicismos y letras pequeñas.
 2. Un asistente conversacional tradicional es **reactivo**: si la persona olvidó la hora de la pastilla, tiene baja visión o no domina un teclado, un chat jamás interviene por su cuenta.
 3. Las cajas genéricas se parecen entre sí y las pastillas sueltas sin empaque generan errores graves de toma.
 
-| Aspecto | Chat de IA convencional | **CuidaVoz (Autónomo en AWS)** |
+| Aspecto | Chat de IA convencional | **Tomasita (Autónomo en AWS)** |
 | :--- | :--- | :--- |
 | **Iniciativa** | Reactivo: espera a que el usuario abra el chat y pregunte | **Proactivo**: **EventBridge Scheduler + Step Functions** disparan la llamada a la hora exacta |
 | **Escalamiento familiar** | Ninguno: si el usuario no responde, no pasa nada | **Autónomo**: tras vencer la ventana sin confirmación, **Amazon SNS** avisa al cuidador |
@@ -112,7 +112,7 @@ stateDiagram-v2
 
 ### Servicios de AWS utilizados y su justificación
 
-| Servicio AWS | Función exacta en CuidaVoz |
+| Servicio AWS | Función exacta en Tomasita |
 | :--- | :--- |
 | **Amazon CloudFront + S3 (Web)** | Publicación segura por HTTPS de la aplicación web React accesible mediante OAC privado. |
 | **Amazon API Gateway (HTTP API) + AWS Lambda** | Backend Python 3.12 serverless sin estado y de costo mínimo (`api_handler` + `workflow_handler`). |
@@ -242,7 +242,7 @@ Al finalizar, la terminal imprimirá tu **URL Pública HTTPS de CloudFront** (en
 ## Guion Sugerido para el Video Demo (4:15 min — Límite Estricto < 5:00 min)
 
 1. **[0:00 – 0:40] El problema y por qué no es otro chat:**
-   Presenta el reto de adultos mayores con recetas múltiples y explica la diferencia clave frente a un chat pasivo: CuidaVoz actúa por su cuenta.
+   Presenta el reto de adultos mayores con recetas múltiples y explica la diferencia clave frente a un chat pasivo: Tomasita actúa por su cuenta.
 2. **[0:40 – 1:35] Panel Cuidador + Cruce de recetas (Textract + Bedrock + DynamoDB):**
    Carga las recetas sintéticas de **Cardiología** y **Endocrinología**, y luego agrega la de **Traumatología (Ibuprofeno)**. Muestra las 2 alertas de interacción entre médicos, cómo suspender Ibuprofeno las limpia al instante y el reporte médico PDF.
 3. **[1:35 – 2:30] Modo Paciente + Verificador con Cámara + Traducción:**

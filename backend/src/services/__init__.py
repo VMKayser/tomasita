@@ -1,1 +1,1 @@
-"""AWS and local service adapters for CuidaVoz."""
+"""AWS and local service adapters for Tomasita."""

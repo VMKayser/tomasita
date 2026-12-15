@@ -194,7 +194,7 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
           <div className="row-wrap">
             <span className="call-ring-badge">
               <PhoneIncoming size={18} aria-hidden="true" />
-              <span>Llamada proactiva CuidaVoz</span>
+              <span>Llamada proactiva Tomasita</span>
             </span>
           </div>
           <button
@@ -221,7 +221,7 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
                   familiar vía Amazon SNS.
                 </span>
                 <progress
-                  className="cuidavoz-progress"
+                  className="tomasita-progress"
                   max={Math.max(1, dose.wait_seconds)}
                   value={secondsLeft}
                   aria-label="Tiempo restante antes de avisar a la familia"

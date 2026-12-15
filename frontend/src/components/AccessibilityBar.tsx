@@ -40,7 +40,7 @@ export const AccessibilityBar: React.FC<AccessibilityBarProps> = ({
             <HeartHandshake size={24} />
           </div>
           <div>
-            <p className="brand-title">CuidaVoz</p>
+            <p className="brand-title">Tomasita</p>
             <p className="brand-subtitle">
               <span>Cuidador Autónomo de Medicación</span>
               <span

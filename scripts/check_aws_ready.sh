@@ -8,7 +8,7 @@ AWS_REGION="${AWS_REGION:-us-east-2}"
 BEDROCK_MODEL_ID="${BEDROCK_MODEL_ID:-us.amazon.nova-lite-v1:0}"
 
 echo "================================================================="
-echo "CuidaVoz — Verificacion de Cuenta y Servicios AWS (${AWS_REGION})"
+echo "Tomasita — Verificacion de Cuenta y Servicios AWS (${AWS_REGION})"
 echo "================================================================="
 
 if ! command -v aws >/dev/null 2>&1; then

@@ -32,14 +32,14 @@ class SNSService:
                 try:
                     resp = sns.publish(
                         TopicArn=self.settings.sns_topic_arn,
-                        Subject=f"[CuidaVoz ALERTA] {title}"[:100],
+                        Subject=f"[Tomasita ALERTA] {title}"[:100],
                         Message=(
                             f"{title}\n\n"
                             f"Paciente: {patient.patient_name}\n"
                             f"Medicamento: {dose.medication_name} ({dose.dosage})\n"
                             f"Hora programada: {dose.scheduled_time}\n\n"
                             f"Detalle: {message}\n\n"
-                            "Por favor comuniquese con su familiar o revise el panel CuidaVoz."
+                            "Por favor comuniquese con su familiar o revise el panel Tomasita."
                         ),
                     )
                     sns_message_id = resp.get("MessageId")
@@ -53,7 +53,7 @@ class SNSService:
                 try:
                     sms_resp = sns.publish(
                         PhoneNumber=phone,
-                        Message=f"CuidaVoz ALERTA: {patient.patient_name} - {title}. {message}"[:155],
+                        Message=f"Tomasita ALERTA: {patient.patient_name} - {title}. {message}"[:155],
                     )
                     if not sns_message_id:
                         sns_message_id = sms_resp.get("MessageId")

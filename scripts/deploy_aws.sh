@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CuidaVoz 1-command AWS deployment script (CloudFormation + S3 + CloudFront + Lambda + Step Functions)
+# Tomasita 1-command AWS deployment script (CloudFormation + S3 + CloudFront + Lambda + Step Functions)
 export PATH="$HOME/.local/bin:$PATH"
 export AWS_PROFILE="${AWS_PROFILE:-cuidavoz}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -96,7 +96,7 @@ aws cloudfront create-invalidation --distribution-id "${DIST_ID}" --paths "/*" >
 
 echo ""
 echo "================================================================="
-echo "DESPLIEGUE CUIDAVOZ COMPLETADO CON EXITO"
+echo "DESPLIEGUE TOMASITA COMPLETADO CON EXITO"
 echo "URL Publica Hackathon (CloudFront): ${PUBLIC_URL}"
 echo "API Gateway Endpoint:               ${API_URL}"
 echo "================================================================="

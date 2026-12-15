@@ -55,7 +55,7 @@ def decode_base64_payload(raw_b64: str) -> tuple[bytes, str]:
     return base64.b64decode(text), mime_type
 
 
-class CuidaVozApp:
+class TomasitaApp:
     def __init__(self, settings: Settings | None = None, store: DataStore | None = None) -> None:
         self.settings = settings or Settings.from_env()
         self.store = store or create_store(self.settings)
@@ -157,7 +157,7 @@ class CuidaVozApp:
     def get_health(self) -> dict[str, Any]:
         return {
             "status": "ok",
-            "service": "CuidaVoz API",
+            "service": "Tomasita API",
             "mode": self.mode,
             "region": self.settings.aws_region,
             "bedrock_model": self.settings.bedrock_model_id,
@@ -913,7 +913,7 @@ class CuidaVozApp:
 
         self._log(
             pid,
-            "CuidaVoz Demo",
+            "Tomasita Demo",
             "Escenario demo con historial visual cargado",
             "Cardiología + Endocrinología, 1 toma confirmada y 2 verificaciones visuales en S3 listas para explorar.",
         )

@@ -1,4 +1,4 @@
-"""Centralized configuration for CuidaVoz backend (local and AWS Lambda)."""
+"""Centralized configuration for Tomasita backend (local and AWS Lambda)."""
 
 from __future__ import annotations
 

@@ -689,7 +689,7 @@ class ClinicalRAGService:
                     for m in audit.get("medication_audits", [])
                 ]
                 prompt = (
-                    "Eres el Guardián Clínico RAG de CuidaVoz en español claro (Lectura Fácil).\n"
+                    "Eres el Guardián Clínico RAG de Tomasita en español claro (Lectura Fácil).\n"
                     f"Edad del paciente: {audit['rag_metadata']['patient_age_evaluated']} años.\n"
                     f"Estado del plan actual: {json.dumps(active_plan, ensure_ascii=False)}\n"
                     f"Hallazgos de auditoría: {json.dumps(audit.get('findings', []), ensure_ascii=False)}\n\n"

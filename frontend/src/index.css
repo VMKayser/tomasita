@@ -1,4 +1,4 @@
-/* CuidaVoz Clinical & Accessible Design System
+/* Tomasita Clinical & Accessible Design System
  * Built with modern-web-guidance (accessibility, dialog, color, respect-os-text-scale, typography, motion):
  * - No root/html font-size override so <meta name="text-scale" content="scale"> scales naturally.
  * - Relative rem/em units, unitless line-height, and min-block-size (never fixed heights on text boxes).
@@ -853,7 +853,7 @@ th {
 }
 
 /* Progress bar for countdown & confidence */
-.cuidavoz-progress {
+.tomasita-progress {
   width: 100%;
   block-size: 0.7rem;
   border-radius: 999px;

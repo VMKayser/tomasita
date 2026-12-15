@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate realistic synthetic medical prescriptions and medication box PNGs for CuidaVoz demo.
+"""Generate realistic synthetic medical prescriptions and medication box PNGs for Tomasita demo.
 
 All data is 100% synthetic/fictional for hackathon demonstration and AWS Textract/Bedrock testing.
 Outputs identical PNG files to:

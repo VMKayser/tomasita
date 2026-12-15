@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  CuidaVoz (Reto 3 Impacto Social - Hackathon AWS): Cuidador Autonomo de Medicacion por Voz y Vision.
+  Tomasita (Reto 3 Impacto Social - Hackathon AWS): Cuidador Autonomo de Medicacion por Voz y Vision.
   Arquitectura 100% serverless: S3 + CloudFront, API Gateway HTTP API, Lambda Python 3.12,
   DynamoDB, Amazon Textract, Amazon Bedrock, Amazon Polly, Amazon Transcribe,
   EventBridge Scheduler, AWS Step Functions y Amazon SNS.
@@ -216,7 +216,7 @@ Resources:
     Type: AWS::SNS::Topic
     Properties:
       TopicName: !Sub '${ProjectName}-caregiver-alerts'
-      DisplayName: CuidaVoz Alertas
+      DisplayName: Tomasita Alertas
 
   CaregiverEmailSubscription:
     Type: AWS::SNS::Subscription
@@ -240,7 +240,7 @@ Resources:
               Service: scheduler.amazonaws.com
             Action: sts:AssumeRole
       Policies:
-        - PolicyName: StartCuidaVozStepFunction
+        - PolicyName: StartTomasitaStepFunction
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
@@ -261,7 +261,7 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
-        - PolicyName: CuidaVozAppPermissions
+        - PolicyName: TomasitaAppPermissions
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
@@ -369,7 +369,7 @@ Resources:
       RoleArn: !GetAtt StepFunctionsRole.Arn
       DefinitionString: !Sub |
         {
-          "Comment": "CuidaVoz autonomous patient call and caregiver escalation workflow",
+          "Comment": "Tomasita autonomous patient call and caregiver escalation workflow",
           "StartAt": "TriggerPatientCall",
           "States": {
             "TriggerPatientCall": {
@@ -497,7 +497,7 @@ Resources:
 
 Outputs:
   PublicWebUrl:
-    Description: URL publica HTTPS de CuidaVoz en CloudFront (entregable del Hackathon)
+    Description: URL publica HTTPS de Tomasita en CloudFront (entregable del Hackathon)
     Value: !Sub 'https://${FrontendDistribution.DomainName}'
   ApiBaseUrl:
     Description: URL base de API Gateway HTTP API

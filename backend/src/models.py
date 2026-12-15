@@ -1,4 +1,4 @@
-"""Domain models and JSON serialization helpers for CuidaVoz."""
+"""Domain models and JSON serialization helpers for Tomasita."""
 
 from __future__ import annotations
 

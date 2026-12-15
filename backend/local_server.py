@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local HTTP development server for CuidaVoz backend (mirrors Lambda API behavior)."""
+"""Local HTTP development server for Tomasita backend (mirrors Lambda API behavior)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,12 @@ BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from src.api_core import CuidaVozApp  # noqa: E402
+from src.api_core import TomasitaApp  # noqa: E402
 
-APP = CuidaVozApp()
+APP = TomasitaApp()
 
 
-class CuidaVozRequestHandler(BaseHTTPRequestHandler):
+class TomasitaRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def _send_json(self, status_code: int, payload: dict) -> None:
@@ -72,17 +72,17 @@ class CuidaVozRequestHandler(BaseHTTPRequestHandler):
         self._handle_write("DELETE")
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
-        sys.stdout.write(f"[CuidaVoz API] {self.address_string()} - {format % args}\n")
+        sys.stdout.write(f"[Tomasita API] {self.address_string()} - {format % args}\n")
 
 
 def main() -> None:
     port = int(os.getenv("PORT", "8000"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), CuidaVozRequestHandler)
-    print(f"CuidaVoz local server listening on http://localhost:{port} (mode={APP.mode})")
+    server = ThreadingHTTPServer(("0.0.0.0", port), TomasitaRequestHandler)
+    print(f"Tomasita local server listening on http://localhost:{port} (mode={APP.mode})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down CuidaVoz local server...")
+        print("\nShutting down Tomasita local server...")
     finally:
         server.server_close()
 

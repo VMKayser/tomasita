@@ -1,1 +1,1 @@
-"""Backend package for CuidaVoz."""
+"""Backend package for Tomasita."""

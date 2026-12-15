@@ -6,15 +6,15 @@ import base64
 import json
 from typing import Any
 
-from ..api_core import CuidaVozApp
+from ..api_core import TomasitaApp
 
-_APP: CuidaVozApp | None = None
+_APP: TomasitaApp | None = None
 
 
-def get_app() -> CuidaVozApp:
+def get_app() -> TomasitaApp:
     global _APP
     if _APP is None:
-        _APP = CuidaVozApp()
+        _APP = TomasitaApp()
     return _APP
 
 

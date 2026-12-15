@@ -134,8 +134,8 @@ export function App(): React.ReactElement {
   useEffect(() => {
     document.title =
       viewMode === 'patient'
-        ? 'Modo Paciente | CuidaVoz'
-        : 'Panel Cuidador | CuidaVoz';
+        ? 'Modo Paciente | Tomasita'
+        : 'Panel Cuidador | Tomasita';
   }, [viewMode]);
 
   useEffect(() => {
@@ -266,7 +266,7 @@ export function App(): React.ReactElement {
       setIncomingCallVoice(res.voice);
       applyDashboard(res.dashboard, true);
       setViewMode('patient');
-      setAssertiveAnnouncement('Llamada proactiva de CuidaVoz iniciada.');
+      setAssertiveAnnouncement('Llamada proactiva de Tomasita iniciada.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Error iniciando llamada autónoma.');
     } finally {
@@ -504,9 +504,9 @@ export function App(): React.ReactElement {
         {!dashboard ? (
           <div className="card stack-sm">
             <h1 id="main-content" tabIndex={-1} className="page-h1">
-              Cargando CuidaVoz...
+              Cargando Tomasita...
             </h1>
-            <progress aria-label="Cargando datos de CuidaVoz" />
+            <progress aria-label="Cargando datos de Tomasita" />
           </div>
         ) : viewMode === 'caregiver' ? (
           <CaregiverView
@@ -552,7 +552,7 @@ export function App(): React.ReactElement {
 
       <footer className="footer">
         <p style={{ margin: 0 }}>
-          CuidaVoz — Reto 3 Impacto Social (Hackathon AWS desde Cero) · Datos sintéticos de demostración
+          Tomasita — Reto 3 Impacto Social (Hackathon AWS desde Cero) · Datos sintéticos de demostración
         </p>
       </footer>
 

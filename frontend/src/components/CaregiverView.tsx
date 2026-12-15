@@ -377,7 +377,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
     <div className="stack-md">
       {/* Print-only Clinical Report Header */}
       <div className="print-only">
-        <h1>CuidaVoz — Reporte Médico Consolidado del Paciente</h1>
+        <h1>Tomasita — Reporte Médico Consolidado del Paciente</h1>
         <p>
           <strong>Paciente:</strong> {dashboard.patient.patient_name} | <strong>Cuidador:</strong>{' '}
           {dashboard.patient.caregiver_name} | <strong>Fecha:</strong> {new Date().toLocaleDateString('es-MX')}
@@ -956,7 +956,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                     Índice Clínico: {clinicalAudit.safety_score}/100
                   </span>
                   <progress
-                    className="cuidavoz-progress"
+                    className="tomasita-progress"
                     max={100}
                     value={clinicalAudit.safety_score}
                     aria-label="Índice de seguridad clínica RAG"
