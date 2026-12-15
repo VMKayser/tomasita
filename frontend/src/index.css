@@ -108,6 +108,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   font-family: var(--font-sans);
@@ -1171,8 +1175,15 @@ dialog::backdrop {
 
 .dose-pill-bar {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 0.45rem;
+  padding-bottom: 0.25rem;
+  scrollbar-width: thin;
+}
+
+.dose-pill-bar > .btn {
+  flex-shrink: 0;
 }
 
 @media (forced-colors: active) {

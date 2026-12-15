@@ -327,6 +327,8 @@ class LocalJsonStore(DataStore):
             raw = self._read_raw()
             existing = raw.get("patients", {}).get(patient_id, {}).get("profile")
             profile = PatientProfile(**existing) if existing else default_patient_profile(patient_id)
+            profile.patient_language = "es"
+            profile.updated_at = utc_now_iso()
             raw.setdefault("patients", {})[patient_id] = {
                 "profile": profile.to_dict(),
                 "prescriptions": [],
@@ -511,6 +513,8 @@ class DynamoDBStore(DataStore):
 
     def reset_patient_data(self, patient_id: str) -> PatientProfile:
         profile = self.get_patient(patient_id)
+        profile.patient_language = "es"
+        self.save_patient(profile)
         for prefix in ("RX#", "MED#", "INT#", "ALERT#", "TEL#", "VER#"):
             items = self._query_records(patient_id, prefix)
             with self.records_tbl.batch_writer() as batch:

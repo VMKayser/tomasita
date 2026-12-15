@@ -24,14 +24,26 @@
 
 <table>
   <tr>
-    <td width="66%" valign="top">
+    <td width="50%" valign="top">
       <h3>Panel Familiar / Cuidador</h3>
-      <p>Consolidación de recetas multi-médico, detección automática de interacciones, CRUD de tratamientos, reprogramación de horarios, reporte médico imprimible en PDF y telemetría AWS en vivo.</p>
+      <p>Consolidación multi-médico, KPIs interactivos, visor estable de recetas, detección de cruces peligrosos y acceso directo al Guardián RAG.</p>
       <img src="docs/screenshots/panel-cuidador.png" alt="Panel Familiar y Gestión de Recetas de Tomasita" width="100%" />
     </td>
-    <td width="34%" valign="top">
+    <td width="50%" valign="top">
+      <h3>Guardián Clínico RAG (Prevención de Negligencias)</h3>
+      <p>Explica en Lectura Fácil para qué sirve cada medicina y detecta sobredosis, riesgos geriátricos AGS Beers 2023 y falta de gastroprotección con citas S3.</p>
+      <img src="docs/screenshots/auditoria-rag.png" alt="Guardián Clínico RAG de Tomasita detectando sobredosis y riesgos Beers" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="65%" valign="top">
+      <h3>Historial Visual con Fotos S3 y Reporte Médico</h3>
+      <p>Registro fotográfico de verificaciones de caja con cámara y archivo de recetas respaldado en Amazon S3 y listo para imprimir en PDF.</p>
+      <img src="docs/screenshots/historial-fotos.png" alt="Historial visual con fotos verificadas de Tomasita" width="100%" />
+    </td>
+    <td width="35%" valign="top">
       <h3>Modo Paciente ("Modo Abuela")</h3>
-      <p>Accesibilidad radical con 1 acción clara por pantalla, tipografía hiperlegible, Alto Contraste, traducción multilingüe, voz en español y botones táctiles gigantes.</p>
+      <p>Confirmación directa en 1 toque (sin obligación de hablar), "¿Para qué te sirve?", voz Polly, traducción instantánea y Alto Contraste.</p>
       <img src="docs/screenshots/modo-paciente.png" alt="Modo Paciente accesible de Tomasita en vista móvil" width="100%" />
     </td>
   </tr>
@@ -59,15 +71,15 @@ Millones de adultos mayores y personas con discapacidad visual, auditiva, motriz
 ## Casos de Uso Principales
 
 1. **Consolidación multi-médico y detección de cruces peligrosos:**
-   El cuidador sube recetas de distintos especialistas (o prueba las 3 recetas sintéticas de Cardiología, Endocrinología y Traumatología). **Amazon Textract + Bedrock** extraen medicamentos, horarios y color de empaque en **Lectura Fácil**, y el motor farmacológico cruza todos los tratamientos activos para alertar al instante conflictos como *Ibuprofeno + Losartán* o *Ibuprofeno + Ácido Acetilsalicílico*.
-2. **Llamada autónoma proactiva y confirmación hablada:**
-   Al llegar la hora programada (o al disparar la demo), **AWS Step Functions** pone la toma en estado `RINGING`. El navegador del paciente abre la llamada entrante con timbre suave, **Amazon Polly** lee las indicaciones en voz cálida y **Amazon Transcribe** (o micrófono del navegador) reconoce frases naturales como *"sí, ya la tomé"*, *"repite"* o *"ayuda"*.
-3. **Escalamiento automático a la familia vía Amazon SNS:**
-   Si vence el temporizador (`WaitForConfirmation`) sin confirmación —o si el adulto mayor toca *"Necesito ayuda"*— el flujo marca la toma como `ESCALATED` y publica una alerta real por **Amazon SNS** (Email / SMS + alerta crítica en el Panel Cuidador).
-4. **Verificador visual de cajas con cámara y rechazo seguro:**
-   Antes de tomar la pastilla, el paciente apunta su cámara a la caja (o selecciona las muestras rápidas). **Textract + Bedrock Multimodal** responden en pantalla y en voz alta: `MATCH` (verde, permite confirmar la toma), `MISMATCH` (rojo, advierte qué caja es y cuál toca) o `UNCLEAR_LOOSE_PILL` (ámbar, rechaza validar una pastilla suelta sin empaque).
-5. **Inclusión multilingüe, gestión de tratamientos y reporte médico PDF:**
-   El paciente puede traducir sus indicaciones y voz al instante entre Español (`Mia`), Inglés (`Joanna`), Portugués (`Camila`) y Francés (`Lea`) con **Amazon Translate + Polly**. El cuidador puede agregar o suspender medicamentos recalculando interacciones y reglas de **EventBridge Scheduler**, reprogramar horarios e imprimir/guardar un reporte clínico limpio para consulta médica.
+   El cuidador sube fotos de recetas reales (con compresión inteligente en navegador) o prueba las 4 muestras sintéticas (**Cardiología**, **Endocrinología**, **Traumatología** y **Prueba de Negligencia / Sobredosis**). **Amazon Textract + Bedrock** extraen medicamentos, horarios y empaque en **Lectura Fácil**, y el motor farmacológico cruza todos los tratamientos activos para alertar conflictos como *Ibuprofeno + Losartán* o *Ibuprofeno + Ácido Acetilsalicílico*.
+2. **Guardián Clínico RAG (Propósito del tratamiento y prevención de negligencias médicas):**
+   Alimentado desde una base clínica de 15 documentos en **Amazon S3** (monografías farmacológicas + **Criterios AGS Beers® 2023** + **OMS Medicación sin Daño**), Tomasita explica en palabras sencillas **para qué sirve cada medicina** (tanto en el Panel Familiar como en Modo Paciente con audio Polly) y audita automáticamente dosis máximas geriátricas, fármacos de alto riesgo en ≥65 años (como *Diazepam* o *Ibuprofeno* en sobredosis de 3,200 mg/día), ausencia de gastroprotector IBP y duplicidades terapéuticas, citando los documentos `[KB-...]` y respondiendo preguntas clínicas interactivas.
+3. **Llamada autónoma proactiva, confirmación en 1 toque y voz opcional:**
+   Al llegar la hora programada (o al disparar la demo), **AWS Step Functions** pone la toma en estado `RINGING`. El adulto mayor puede confirmar **con un solo toque en un botón táctil gigante (sin obligación de hablar)**, o usar opcionalmente confirmación por voz con **Amazon Polly + Amazon Transcribe** (*"sí, ya la tomé"*, *"repite"* o *"ayuda"*).
+4. **Escalamiento automático a la familia vía Amazon SNS:**
+   Si vence el temporizador (`WaitForConfirmation`) sin confirmación —o si el adulto mayor toca *"Necesito ayuda"*— el flujo marca la toma como `ESCALATED` y publica una alerta real por **Amazon SNS** (Email / SMS + barra prioritaria en el Panel Cuidador).
+5. **Verificador visual con cámara, historial fotográfico en S3 e inclusión multilingüe:**
+   Antes de tomar la pastilla, el paciente apunta su cámara a la caja (o selecciona las 6 muestras rápidas: Losartán, Aspirina, Metformina, Ibuprofeno, Diazepam o Pastilla suelta). **Textract + Bedrock Multimodal** responden en pantalla y en voz alta (`MATCH`, `MISMATCH`, `UNCLEAR_LOOSE_PILL`) y guardan cada foto con URL estable en el historial S3. Además, el paciente traduce indicaciones y voz al instante (`ES`/`EN`/`PT`/`FR`) con **Amazon Translate + Polly**.
 
 ---
 
@@ -80,9 +92,10 @@ flowchart TB
     CF --> APIGW["Amazon API Gateway (HTTP API v2)"]
     APIGW --> LambdaAPI["AWS Lambda Python 3.12 (API)"]
 
-    LambdaAPI --> S3Media["Amazon S3 (Recetas y Capturas)"]
+    LambdaAPI --> S3Media["Amazon S3 (Recetas, Cajas e Historial)"]
+    LambdaAPI --> S3KB["Amazon S3 (Base Clinica RAG - OMS / Beers 2023)"]
     LambdaAPI --> Textract["Amazon Textract (OCR)"]
-    LambdaAPI --> Bedrock["Amazon Bedrock (Lectura Facil + Vision)"]
+    LambdaAPI --> Bedrock["Amazon Bedrock (Lectura Facil, RAG y Vision)"]
     LambdaAPI --> DDB["Amazon DynamoDB (3 Tablas)"]
     LambdaAPI --> Polly["Amazon Polly (Voz Neural Multilingue)"]
     LambdaAPI --> Transcribe["Amazon Transcribe (Confirmacion Voz)"]
@@ -116,9 +129,9 @@ stateDiagram-v2
 | :--- | :--- |
 | **Amazon CloudFront + S3 (Web)** | Publicación segura por HTTPS de la aplicación web React accesible mediante OAC privado. |
 | **Amazon API Gateway (HTTP API) + AWS Lambda** | Backend Python 3.12 serverless sin estado y de costo mínimo (`api_handler` + `workflow_handler`). |
-| **Amazon S3 (Media)** | Almacenamiento privado y cifrado (SSE-S3) de fotos de recetas, capturas de cámara y clips de voz. |
+| **Amazon S3 (Media + Base RAG)** | Almacenamiento privado y cifrado (SSE-S3) de fotos de recetas/cajas (URLs prefirmadas en historial), clips de voz y la base clínica RAG (`knowledge-base/clinical_vademecum.json`). |
 | **Amazon Textract** | Extracción OCR de texto en recetas de distintos médicos y etiquetas de cajas farmacéuticas. |
-| **Amazon Bedrock (`us.amazon.nova-lite-v1:0`)** | Traducción a **Lectura Fácil**, estructuración de horarios, análisis multi-receta y verificación visual multimodal. |
+| **Amazon Bedrock (`us.amazon.nova-lite-v1:0` + `titan-embed-text-v2:0`)** | Traducción a **Lectura Fácil**, RAG clínico híbrido para explicar tratamientos y prevenir negligencias/sobredosis, y verificación visual multimodal. |
 | **Amazon DynamoDB** | Persistencia en 3 tablas (`Patients`, `Medications`, `DoseEvents` con `PatientIndex`) para historial y estado de tomas. |
 | **Amazon EventBridge Scheduler + AWS Step Functions** | **Diferenciador autónomo:** programa tomas diarias, dispara la llamada, espera `waitSeconds` y decide si escalar. |
 | **Amazon Polly + Amazon Transcribe** | Voz neural multilingüe para hablarle al adulto mayor y comprensión de respuestas habladas o grabadas por micrófono. |
@@ -132,19 +145,21 @@ stateDiagram-v2
 
 ```text
 ├── backend/
+│   ├── knowledge_base/
+│   │   └── clinical_vademecum.json     # 15 documentos clínicos RAG (OMS + AGS Beers 2023 + AEMPS)
 │   ├── local_server.py                 # Servidor HTTP local (espejo de API Gateway)
 │   ├── requirements.txt                # Dependencia boto3 para modo AWS
-│   ├── sample_assets/                  # Imágenes sintéticas para pruebas OCR/Visión
+│   ├── sample_assets/                  # 10 imágenes sintéticas (4 recetas + 6 cajas/pastilla)
 │   ├── src/
-│   │   ├── api_core.py                 # Router y lógica de negocio compartida
+│   │   ├── api_core.py                 # Router, endpoints RAG (/api/rag/audit, /api/rag/ask) y orquestación
 │   │   ├── config.py                   # Configuración centralizada por variables de entorno
 │   │   ├── models.py                   # Modelos de dominio y serialización JSON
 │   │   ├── store.py                    # Abstracción dual: LocalJsonStore y DynamoDBStore
 │   │   ├── handlers/
 │   │   │   ├── api_handler.py          # Handler Lambda para API Gateway HTTP API v2
 │   │   │   └── workflow_handler.py     # Handler Lambda para AWS Step Functions
-│   │   └── services/                   # Adaptadores S3, Textract, Bedrock, Polly, Transcribe,
-│   │                                   # Translate, SNS, Connect, Scheduler y reglas clínicas
+│   │   └── services/                   # Adaptadores S3, Textract, Bedrock, RAG Clínico, Polly, Transcribe,
+│   │                                   # Translate, SNS, Connect, Scheduler y reglas de interacción
 │   └── tests/
 │       └── test_backend.py             # Suite de 10 pruebas unitarias y de flujo autónomo
 ├── docs/
@@ -155,7 +170,7 @@ stateDiagram-v2
 │   └── src/
 │       ├── App.tsx                     # Estado global, polling, toasts y regiones aria-live
 │       ├── index.css                   # Sistema de diseño accesible, Alto Contraste y @media print
-│       ├── utils/                      # Síntesis/grabación de voz (Polly/MediaRecorder) y colores
+│       ├── utils/                      # Síntesis/grabación de voz (Polly/MediaRecorder), compresión foto y colores
 │       └── components/                 # AccessibilityBar, CaregiverView, PatientView,
 │                                       # IncomingCallDialog, PillVerifierDialog, ArchitecturePanel
 ├── infra/
@@ -197,7 +212,7 @@ Abre `http://localhost:5173` en tu navegador (o `http://localhost:5173/?view=pat
 ```bash
 python3 -m unittest discover -s backend/tests -v
 ```
-Cubre: cruce multi-receta (4 medicamentos, 2 alertas), confirmación por voz sin escalamiento, timeout automático a `ESCALATED` + alerta SNS, los 3 veredictos del verificador visual, CRUD + reprogramación + recálculo de alertas, traducción multilingüe y handlers de Lambda / Step Functions (`10/10 OK`).
+Cubre: cruce multi-receta (4 medicamentos, 2 alertas), auditoría clínica RAG (propósito, sobredosis 3,200 mg/día, Beers 2023 y citas `[KB-...]`), consulta `/api/rag/ask`, historial fotográfico estable, confirmación sin voz y con voz, timeout automático a `ESCALATED` + alerta SNS, los 3 veredictos del verificador visual, CRUD + reprogramación, traducción multilingüe y handlers de Lambda / Step Functions (`10/10 OK`).
 
 ---
 
@@ -239,17 +254,17 @@ Al finalizar, la terminal imprimirá tu **URL Pública HTTPS de CloudFront** (en
 
 ---
 
-## Guion Sugerido para el Video Demo (4:15 min — Límite Estricto < 5:00 min)
+## Guion Sugerido para el Video Demo (4:30 min — Límite Estricto < 5:00 min)
 
 1. **[0:00 – 0:40] El problema y por qué no es otro chat:**
    Presenta el reto de adultos mayores con recetas múltiples y explica la diferencia clave frente a un chat pasivo: Tomasita actúa por su cuenta.
-2. **[0:40 – 1:35] Panel Cuidador + Cruce de recetas (Textract + Bedrock + DynamoDB):**
-   Carga las recetas sintéticas de **Cardiología** y **Endocrinología**, y luego agrega la de **Traumatología (Ibuprofeno)**. Muestra las 2 alertas de interacción entre médicos, cómo suspender Ibuprofeno las limpia al instante y el reporte médico PDF.
-3. **[1:35 – 2:30] Modo Paciente + Verificador con Cámara + Traducción:**
-   Cambia a **Modo Paciente ("Modo Abuela")**, activa **Alto Contraste / Texto XL**, muestra la traducción instantánea con **Amazon Translate + Polly** y el Verificador Visual con **Caja Losartán (`MATCH`)**, **Caja Ibuprofeno (`MISMATCH`)** y **Pastilla suelta (`UNCLEAR_LOOSE_PILL`)**.
-4. **[2:30 – 3:35] El momento WOW — Llamada Autónoma + Escalamiento SNS (EventBridge + Step Functions):**
+2. **[0:40 – 1:45] Panel Cuidador + Guardián Clínico RAG (S3 + Textract + Bedrock + DynamoDB):**
+   Muestra el escenario precargado (Cardiología, Endocrinología e historial con fotos verificadas), suma **Traumatología (Ibuprofeno 400 mg)** y la **Prueba de Negligencia / Sobredosis**. En **Guardián RAG Clínico**, muestra la explicación en Lectura Fácil (*¿Para qué sirve?*), las alertas críticas de sobredosis (3,200 mg/día) y AGS Beers 2023 con citas S3 `[KB-...]`, y el consultor interactivo con voz Amazon Polly.
+3. **[1:45 – 2:45] Modo Paciente accesible + 1 toque sin voz forzada + Verificador con Cámara:**
+   Cambia a **Modo Paciente ("Modo Abuela")**, muestra *"¿Para qué te sirve esta medicina?"*, confirma una toma **con 1 solo toque sin hablar**, cambia idioma con **Amazon Translate + Polly** y prueba el **Verificador Visual** con **Caja Losartán (`MATCH`)**, **Caja Ibuprofeno (`MISMATCH`)** y **Pastilla suelta (`UNCLEAR_LOOSE_PILL`)** quedando las fotos en **Historial con Fotos**.
+4. **[2:45 – 3:45] El momento WOW — Llamada Autónoma + Escalamiento SNS (EventBridge + Step Functions):**
    Dispara la llamada autónoma (ventana demo de 20s):
-   - Primero muestra la llamada entrante con voz en español y confirmación hablada *"Sí, ya la tomé"*.
+   - Primero muestra la llamada entrante con voz en español y confirmación directa o hablada *"Sí, ya la tomé"*.
    - Luego dispara otra toma y déjala vencer sin responder para mostrar cómo **Step Functions** cambia el estado a `ESCALATED` y envía la alerta real en **Amazon SNS**.
-5. **[3:35 – 4:15] Arquitectura AWS y cierre:**
-   Muestra la pestaña de **Arquitectura AWS (Telemetría en Vivo)**, los diagramas en GitHub y la URL pública desplegada en AWS CloudFront.
+5. **[3:45 – 4:30] Arquitectura AWS y cierre:**
+   Muestra la pestaña **Arquitectura AWS (Telemetría en Vivo)**, los diagramas en GitHub (`https://github.com/VMKayser/tomasita`) y la URL pública desplegada en AWS CloudFront.
