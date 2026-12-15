@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, RotateCcw, X } from 'lucide-react';
 import {
   acknowledgeCaregiverAlerts,
   analyzePrescription,
+  approveMedication,
   askClinicalRag,
   confirmDose,
   createMedication,
@@ -10,12 +11,14 @@ import {
   fetchDashboard,
   loadDemoScenario,
   parseVoiceConfirmation,
+  previewPrescription,
   requestPatientHelp,
   rescheduleDose,
   resetDemo,
   speakViaBackend,
   translateDose,
   triggerAutonomousCall,
+  undoConfirmDose,
   updateCaregiverSettings,
   verifyPillImage,
 } from './api';
@@ -31,10 +34,18 @@ import type {
   DoseEvent,
   PatientLanguage,
   PrescriptionSampleId,
+  PreviewMedicationDraft,
   RagAskResponse,
   VoicePayload,
 } from './types';
+import { formatHumanTime, getClientMinutes } from './utils/formatters';
 import { playVoiceResponse } from './utils/speech';
+
+interface ToastState {
+  message: string;
+  tone: 'ok' | 'warn' | 'danger';
+  undoDoseId?: string;
+}
 
 const SPEECH_LANG_MAP: Record<PatientLanguage, string> = {
   es: 'es-MX',
@@ -54,7 +65,11 @@ export function App(): React.ReactElement {
   const [largeText, setLargeText] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [toastMsg, setToastMsg] = useState('');
+  // Aviso que no desaparece solo: lo que no se pudo leer de una receta y lo que quedó en pausa.
+  const [reviewNotice, setReviewNotice] = useState<{ unread: string[]; held: string[] } | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [toastPaused, setToastPaused] = useState(false);
+  const toastElRef = useRef<HTMLDivElement | null>(null);
   const [politeAnnouncement, setPoliteAnnouncement] = useState('');
   const [assertiveAnnouncement, setAssertiveAnnouncement] = useState('');
 
@@ -84,15 +99,19 @@ export function App(): React.ReactElement {
     setBusy(value);
   }, []);
 
-  const showToast = useCallback((message: string) => {
-    setToastMsg(message);
-  }, []);
+  const showToast = useCallback(
+    (message: string, tone: ToastState['tone'] = 'ok', undoDoseId?: string) => {
+      setToast({ message, tone, undoDoseId });
+    },
+    [],
+  );
 
   useEffect(() => {
-    if (!toastMsg) return undefined;
-    const id = window.setTimeout(() => setToastMsg(''), 4200);
+    if (!toast || toastPaused) return undefined;
+    const ms = toast.undoDoseId ? 9000 : 4800;
+    const id = window.setTimeout(() => setToast(null), ms);
     return () => window.clearTimeout(id);
-  }, [toastMsg]);
+  }, [toast, toastPaused]);
 
   const refresh = useCallback(async () => {
     if (busyRef.current) return;
@@ -135,7 +154,7 @@ export function App(): React.ReactElement {
     document.title =
       viewMode === 'patient'
         ? 'Modo Paciente | Tomasita'
-        : 'Panel Cuidador | Tomasita';
+        : 'Panel del cuidador | Tomasita';
   }, [viewMode]);
 
   useEffect(() => {
@@ -149,7 +168,31 @@ export function App(): React.ReactElement {
       ? dashboard.active_call_dose
       : null;
 
-  const handleAnalyzePrescription = async (payload: {
+  const modalDialogOpen = Boolean(activeCallDose || verifierOpen);
+
+  useEffect(() => {
+    const el = toastElRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (!el) return;
+    if (toast && !modalDialogOpen) {
+      try {
+        if (!el.matches(':popover-open')) {
+          el.showPopover?.();
+        }
+      } catch {
+        // Fallback when Popover API is unavailable
+      }
+    } else {
+      try {
+        if (el.matches(':popover-open')) {
+          el.hidePopover?.();
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }, [toast, modalDialogOpen]);
+
+  const handlePreviewPrescription = async (payload: {
     sample_id?: PrescriptionSampleId;
     image_base64?: string;
     filename?: string;
@@ -158,25 +201,54 @@ export function App(): React.ReactElement {
     setMutationBusy(true);
     setErrorMsg('');
     try {
+      return await previewPrescription(payload);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo leer la receta.');
+      throw err;
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleAnalyzePrescription = async (payload: {
+    sample_id?: PrescriptionSampleId;
+    image_base64?: string;
+    filename?: string;
+    manual_text?: string;
+    confirmed_review?: boolean;
+    medications_override?: PreviewMedicationDraft[];
+  }) => {
+    setMutationBusy(true);
+    setErrorMsg('');
+    try {
       const res = await analyzePrescription(payload);
       applyDashboard(res.dashboard, true);
-      const count = res.dashboard.summary.total_interactions;
+      const unread = res.unrecognized_items || [];
+      const held = res.held_medications || [];
+      setReviewNotice(unread.length || held.length ? { unread, held } : null);
+      const totalAlerts =
+        res.dashboard.summary.total_safety_alerts ??
+        ((res.dashboard.clinical_audit?.findings.length || 0) + res.dashboard.interaction_alerts.length);
       const ragCritical = res.dashboard.clinical_audit?.critical_count || 0;
       if (ragCritical > 0) {
-        const msg = `¡Alerta clínica RAG! Se detectaron ${ragCritical} riesgo(s) crítico(s) de sobredosis o seguridad geriátrica.`;
+        const msg = `Riesgo crítico detectado (${ragCritical} alerta${ragCritical === 1 ? '' : 's'}). Los medicamentos riesgosos quedaron en pausa.`;
         setAssertiveAnnouncement(msg);
-        showToast(msg);
-      } else if (count > 0) {
-        const msg = `Receta analizada. Se detectaron ${count} alerta(s) de cruce entre medicamentos.`;
+        showToast(msg, 'danger');
+      } else if (totalAlerts > 0) {
+        const msg = `Receta guardada con ${totalAlerts} alerta(s) de seguridad para revisar.`;
         setAssertiveAnnouncement(msg);
-        showToast(msg);
-      } else {
-        const msg = 'Receta analizada, validada con RAG clínico y agregada al plan diario.';
+        showToast(msg, 'warn');
+      } else if (held.length > 0) {
+        const msg = 'Receta guardada. Complete los datos pendientes antes de programar horarios.';
         setPoliteAnnouncement(msg);
-        showToast(msg);
+        showToast(msg, 'warn');
+      } else {
+        const msg = 'Receta analizada, verificada y agregada al plan diario.';
+        setPoliteAnnouncement(msg);
+        showToast(msg, 'ok');
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error analizando receta.');
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo procesar la receta.');
     } finally {
       setMutationBusy(false);
     }
@@ -186,8 +258,9 @@ export function App(): React.ReactElement {
     name: string;
     active_ingredient?: string;
     dosage: string;
-    schedule_times: string[];
-    packaging_description: string;
+    schedule_times?: string[];
+    as_needed?: boolean;
+    packaging_description?: string;
     doctor_name?: string;
     specialty?: string;
     instructions_easy?: string;
@@ -198,11 +271,50 @@ export function App(): React.ReactElement {
     try {
       const res = await createMedication(payload);
       applyDashboard(res.dashboard, true);
-      const msg = `Medicamento ${payload.name} agregado y programado.`;
-      setPoliteAnnouncement(msg);
-      showToast(msg);
+      const added = res.dashboard.medications.find((m) => m.name === payload.name);
+      if (added?.review_status === 'PENDING_REVIEW') {
+        const msg = `${payload.name} quedó en pausa: revise las alertas y apruébelo para programar sus tomas.`;
+        setAssertiveAnnouncement(msg);
+        showToast(msg, 'warn');
+      } else {
+        const msg = `Medicamento ${payload.name} agregado al plan.`;
+        setPoliteAnnouncement(msg);
+        showToast(msg, 'ok');
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error agregando medicamento.');
+      const msg = err instanceof Error ? err.message : 'Error agregando medicamento.';
+      setErrorMsg(msg);
+      throw err;
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleApproveMedication = async (
+    medicationId: string,
+    details?: {
+      schedule_times?: string[];
+      packaging_description?: string;
+      doctor_name?: string;
+      specialty?: string;
+      as_needed?: boolean;
+    },
+  ) => {
+    setMutationBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await approveMedication(medicationId, details);
+      applyDashboard(res.dashboard, true);
+      const med = res.dashboard.medications.find((m) => m.medication_id === medicationId);
+      const msg = `${med?.name || 'Medicamento'} aprobado: ${res.scheduled_doses} toma(s) activadas.`;
+      setPoliteAnnouncement(msg);
+      showToast(msg, 'ok');
+      setReviewNotice((prev) =>
+        prev ? { ...prev, held: prev.held.filter((name) => name !== med?.name) } : prev,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo aprobar el medicamento.');
+      throw err;
     } finally {
       setMutationBusy(false);
     }
@@ -216,7 +328,7 @@ export function App(): React.ReactElement {
       applyDashboard(res.dashboard, true);
       const msg = 'Medicamento suspendido y alertas recalculadas.';
       setPoliteAnnouncement(msg);
-      showToast(msg);
+      showToast(msg, 'ok');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Error suspendiendo medicamento.');
     } finally {
@@ -230,9 +342,9 @@ export function App(): React.ReactElement {
     try {
       const res = await rescheduleDose(doseId, scheduledTime);
       applyDashboard(res.dashboard, true);
-      const msg = `Horario actualizado a las ${scheduledTime} hrs.`;
+      const msg = `Horario actualizado a las ${formatHumanTime(scheduledTime)}.`;
       setPoliteAnnouncement(msg);
-      showToast(msg);
+      showToast(msg, 'ok');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Error reprogramando horario.');
     } finally {
@@ -247,7 +359,7 @@ export function App(): React.ReactElement {
       const res = await translateDose(doseId, language);
       applyDashboard(res.dashboard, true);
       void playVoiceResponse(res.voice, res.translated_prompt, res.speech_lang);
-      showToast(`Indicaciones traducidas a ${res.language_label}.`);
+      showToast(`Indicaciones en ${res.language_label}.`, 'ok');
       return res;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Error traduciendo indicaciones.');
@@ -257,7 +369,7 @@ export function App(): React.ReactElement {
     }
   };
 
-  const handleTriggerCall = async (doseId: string, waitSeconds?: number) => {
+  const handleTriggerCall = async (doseId: string, waitSeconds?: number, switchToPatient = false) => {
     setMutationBusy(true);
     setErrorMsg('');
     setCallDialogDismissedFor(null);
@@ -265,26 +377,57 @@ export function App(): React.ReactElement {
       const res = await triggerAutonomousCall(doseId, waitSeconds);
       setIncomingCallVoice(res.voice);
       applyDashboard(res.dashboard, true);
-      setViewMode('patient');
-      setAssertiveAnnouncement('Llamada proactiva de Tomasita iniciada.');
+      if (switchToPatient) {
+        setViewMode('patient');
+      } else {
+        showToast('Llamada de recordatorio iniciada para la toma seleccionada.', 'ok');
+      }
+      setAssertiveAnnouncement('Llamada de recordatorio de Tomasita iniciada.');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error iniciando llamada autónoma.');
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo iniciar la llamada.');
     } finally {
       setMutationBusy(false);
     }
   };
 
-  const handleConfirmDose = async (doseId: string, method: 'voice' | 'camera' | 'button' = 'button') => {
+  const handleConfirmDose = async (
+    doseId: string,
+    method: 'voice' | 'camera' | 'button' = 'button',
+    actor: 'patient' | 'caregiver' = 'patient',
+  ) => {
     setMutationBusy(true);
     setErrorMsg('');
     try {
-      const res = await confirmDose(doseId, method);
+      const confirmedBy =
+        actor === 'caregiver'
+          ? (dashboard?.patient.caregiver_name || 'Cuidador').split('(')[0].trim()
+          : (dashboard?.patient.patient_name || 'Paciente').split('(')[0].trim();
+      const res = await confirmDose(doseId, method, {
+        confirmed_by: confirmedBy,
+        client_minutes: getClientMinutes(),
+      });
       applyDashboard(res.dashboard, true);
       setPoliteAnnouncement(res.reply_text);
-      showToast(res.reply_text);
+      showToast(res.reply_text, 'ok', doseId);
       void playVoiceResponse(res.voice, res.reply_text);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error confirmando toma.');
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo confirmar la toma.');
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleUndoConfirmDose = async (doseId: string) => {
+    setMutationBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await undoConfirmDose(doseId);
+      applyDashboard(res.dashboard, true);
+      const msg = 'Confirmación deshecha. La toma volvió a su estado pendiente.';
+      setPoliteAnnouncement(msg);
+      showToast(msg, 'ok');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo deshacer la confirmación.');
     } finally {
       setMutationBusy(false);
     }
@@ -333,7 +476,7 @@ export function App(): React.ReactElement {
       }
       return res.voice_intent;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error enviando audio a Transcribe.';
+      const msg = err instanceof Error ? err.message : 'No se pudo procesar la nota de voz.';
       setErrorMsg(msg);
       return { intent: 'UNKNOWN', reply_text: msg, transcript: '' };
     } finally {
@@ -348,10 +491,10 @@ export function App(): React.ReactElement {
       const res = await requestPatientHelp(doseId);
       applyDashboard(res.dashboard, true);
       setAssertiveAnnouncement(res.reply_text);
-      showToast('Aviso urgente enviado a tu familiar.');
+      showToast('Aviso urgente enviado a su familiar.', 'warn');
       void playVoiceResponse(res.voice, res.reply_text);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Error enviando alerta a familia.');
+      setErrorMsg(err instanceof Error ? err.message : 'Error enviando aviso a la familia.');
     } finally {
       setMutationBusy(false);
     }
@@ -458,11 +601,11 @@ export function App(): React.ReactElement {
     try {
       const res = await askClinicalRag(question);
       applyDashboard(res.dashboard, true);
-      setPoliteAnnouncement('Consulta clínica RAG respondida con fuentes citadas.');
-      showToast('Guardián RAG respondió con citas verificadas.');
+      setPoliteAnnouncement('Consulta respondida con respaldo clínico.');
+      showToast('Consulta clínica respondida con fuentes verificadas.', 'ok');
       return res;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error consultando base clínica RAG.';
+      const msg = err instanceof Error ? err.message : 'Error consultando la guía clínica.';
       setErrorMsg(msg);
       throw err;
     } finally {
@@ -487,7 +630,6 @@ export function App(): React.ReactElement {
         onToggleHighContrast={() => setHighContrast((v) => !v)}
         largeText={largeText}
         onToggleLargeText={() => setLargeText((v) => !v)}
-        awsMode={dashboard?.mode || 'local'}
         unreadAlerts={dashboard?.summary.unread_caregiver_alerts || 0}
         onLoadScenario={() => void handleLoadScenario()}
         onReset={() => void handleReset()}
@@ -497,7 +639,37 @@ export function App(): React.ReactElement {
       <main className="main-container">
         {errorMsg && (
           <div className="banner banner-danger" role="alert">
-            <strong>Atención:</strong> {errorMsg}
+            <AlertTriangle size={20} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span style={{ flex: 1 }}>
+              <strong>Atención:</strong> {errorMsg}
+            </span>
+            <button type="button" className="btn btn-compact" onClick={() => setErrorMsg('')}>
+              Cerrar
+            </button>
+          </div>
+        )}
+
+        {reviewNotice && viewMode === 'caregiver' && (reviewNotice.unread.length > 0 || reviewNotice.held.length > 0) && (
+          <div className="banner banner-warn" role="alert" style={{ alignItems: 'flex-start' }}>
+            <AlertTriangle size={20} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <div className="stack-sm" style={{ flex: 1, gap: '0.35rem' }}>
+              <strong>Revise la receta antes de seguir</strong>
+              {reviewNotice.unread.length > 0 && (
+                <span>
+                  No pude leer: <strong>{reviewNotice.unread.join(', ')}</strong>. Agréguelo a mano en
+                  &ldquo;Agregar medicamento&rdquo; para que también se revise.
+                </span>
+              )}
+              {reviewNotice.held.length > 0 && (
+                <span>
+                  En pausa hasta que usted lo apruebe: <strong>{reviewNotice.held.join(', ')}</strong>. No se
+                  programan ni se llama al paciente para tomarlos.
+                </span>
+              )}
+            </div>
+            <button type="button" className="btn btn-compact" onClick={() => setReviewNotice(null)}>
+              Entendido
+            </button>
           </div>
         )}
 
@@ -511,12 +683,15 @@ export function App(): React.ReactElement {
         ) : viewMode === 'caregiver' ? (
           <CaregiverView
             dashboard={dashboard}
+            onPreviewPrescription={handlePreviewPrescription}
             onAnalyzePrescription={handleAnalyzePrescription}
             onCreateMedication={handleCreateMedication}
             onDeleteMedication={handleDeleteMedication}
+            onApproveMedication={handleApproveMedication}
             onRescheduleDose={handleRescheduleDose}
-            onConfirmDose={(doseId) => handleConfirmDose(doseId, 'button')}
-            onTriggerCall={(doseId, waitSec) => handleTriggerCall(doseId, waitSec)}
+            onConfirmDose={(doseId) => handleConfirmDose(doseId, 'button', 'caregiver')}
+            onUndoConfirmDose={handleUndoConfirmDose}
+            onTriggerCall={(doseId, waitSec) => handleTriggerCall(doseId, waitSec, false)}
             onOpenVerifier={(dose) => {
               setVerifierDose(dose);
               setVerifierOpen(true);
@@ -539,11 +714,9 @@ export function App(): React.ReactElement {
             onVoiceTranscript={handleVoiceTranscript}
             onVoiceAudio={handleVoiceAudio}
             onTranslateDose={handleTranslateDose}
-            onConfirmDose={(doseId) => handleConfirmDose(doseId, 'button')}
+            onConfirmDose={(doseId) => handleConfirmDose(doseId, 'button', 'patient')}
+            onUndoConfirmDose={handleUndoConfirmDose}
             onRequestHelp={handleRequestHelp}
-            onTriggerDemoCall={(doseId) =>
-              handleTriggerCall(doseId, dashboard.patient.demo_wait_seconds || 25)
-            }
             onLoadScenario={handleLoadScenario}
             busy={busy}
           />
@@ -552,31 +725,60 @@ export function App(): React.ReactElement {
 
       <footer className="footer">
         <p style={{ margin: 0 }}>
-          Tomasita — Reto 3 Impacto Social (Hackathon AWS desde Cero) · Datos sintéticos de demostración
+          Tomasita — Reto 3 Impacto Social · Datos sintéticos de demostración
         </p>
       </footer>
 
-      {toastMsg && (
-        <div className="toast-banner" role="status">
-          <CheckCircle2 size={20} aria-hidden="true" style={{ flexShrink: 0 }} />
-          <span style={{ flex: 1 }}>{toastMsg}</span>
-          <button
-            type="button"
-            className="btn btn-compact"
-            style={{ background: 'transparent', color: 'inherit', borderColor: 'currentColor' }}
-            aria-label="Cerrar notificación"
-            onClick={() => setToastMsg('')}
+      <div role="region" aria-label="Notificaciones" className="toast-region">
+        {toast && !modalDialogOpen && (
+          <div
+            ref={toastElRef}
+            {...({ popover: 'manual' } as Record<string, string>)}
+            className={`toast-banner toast-${toast.tone}`}
+            role="status"
+            onMouseEnter={() => setToastPaused(true)}
+            onMouseLeave={() => setToastPaused(false)}
+            onFocusCapture={() => setToastPaused(true)}
+            onBlurCapture={() => setToastPaused(false)}
           >
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
-      )}
+            {toast.tone === 'ok' ? (
+              <CheckCircle2 size={20} aria-hidden="true" style={{ flexShrink: 0 }} />
+            ) : (
+              <AlertTriangle size={20} aria-hidden="true" style={{ flexShrink: 0 }} />
+            )}
+            <span style={{ flex: 1 }}>{toast.message}</span>
+            {toast.undoDoseId && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => {
+                  const target = toast.undoDoseId;
+                  setToast(null);
+                  if (target) void handleUndoConfirmDose(target);
+                }}
+              >
+                <RotateCcw size={15} aria-hidden="true" />
+                <span>Deshacer</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-compact"
+              aria-label="Cerrar notificación"
+              onClick={() => setToast(null)}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
 
       <IncomingCallDialog
         dose={activeCallDose}
         patientName={dashboard?.patient.patient_name || 'Doña Rosa'}
+        caregiverName={dashboard?.patient.caregiver_name || 'su familiar'}
         initialVoice={incomingCallVoice}
-        onConfirmButton={(doseId) => handleConfirmDose(doseId, 'button')}
+        onConfirmButton={(doseId) => handleConfirmDose(doseId, 'button', 'patient')}
         onVoiceTranscript={handleVoiceTranscript}
         onVoiceAudio={handleVoiceAudio}
         onRepeatSpeech={(text) => handleSpeakText(text, dashboard?.patient.patient_language)}
@@ -600,7 +802,7 @@ export function App(): React.ReactElement {
         targetDose={verifierDose}
         onClose={() => setVerifierOpen(false)}
         onVerify={handleVerifyPill}
-        onConfirmMatchedDose={(doseId) => handleConfirmDose(doseId, 'camera')}
+        onConfirmMatchedDose={(doseId) => handleConfirmDose(doseId, 'camera', 'patient')}
         busy={busy}
       />
     </div>

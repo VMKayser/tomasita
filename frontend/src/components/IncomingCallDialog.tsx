@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Camera, CheckCircle2, Mic, PhoneIncoming, Volume2, X } from 'lucide-react';
+import { AlertTriangle, Camera, CheckCircle2, HeartHandshake, Mic, PhoneIncoming, Volume2, X } from 'lucide-react';
 import type { DoseEvent, VoicePayload } from '../types';
+import { formatHumanTime } from '../utils/formatters';
 import { getBoxSwatchClass } from '../utils/pillColors';
 import {
   isAudioRecordingSupported,
@@ -16,6 +17,7 @@ import {
 interface IncomingCallDialogProps {
   dose: DoseEvent | null;
   patientName: string;
+  caregiverName: string;
   initialVoice?: VoicePayload | null;
   onConfirmButton: (doseId: string) => Promise<void>;
   onVoiceTranscript: (doseId: string, transcript: string) => Promise<{ intent: string; reply_text: string }>;
@@ -34,6 +36,7 @@ interface IncomingCallDialogProps {
 export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
   dose,
   patientName,
+  caregiverName,
   initialVoice,
   onConfirmButton,
   onVoiceTranscript,
@@ -47,11 +50,13 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const stopMicRef = useRef<(() => void) | null>(null);
   const stopRecRef = useRef<(() => void) | null>(null);
-  const [secondsLeft, setSecondsLeft] = useState<number>(25);
   const [listening, setListening] = useState(false);
   const [recordingAudio, setRecordingAudio] = useState(false);
   const [voiceFeedback, setVoiceFeedback] = useState('');
   const [manualPhrase, setManualPhrase] = useState('');
+
+  const patientFirst = patientName.split('(')[0].trim();
+  const caregiverFirst = caregiverName.split('(')[0].trim();
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -82,19 +87,6 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
   }, [dose?.dose_id, dose?.status, dose?.call_started_at, initialVoice, dose?.spoken_prompt]);
 
   useEffect(() => {
-    if (!dose || dose.status !== 'RINGING') return undefined;
-
-    const updateRemaining = () => {
-      const started = dose.call_started_at ? Date.parse(dose.call_started_at) : Date.now();
-      const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
-      setSecondsLeft(Math.max(0, dose.wait_seconds - elapsed));
-    };
-    updateRemaining();
-    const id = window.setInterval(updateRemaining, 500);
-    return () => window.clearInterval(id);
-  }, [dose?.dose_id, dose?.status, dose?.call_started_at, dose?.wait_seconds]);
-
-  useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return undefined;
     const handleClose = () => {
@@ -121,7 +113,7 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
     stopRingtone();
     stopAllSpeech();
     setListening(true);
-    setVoiceFeedback('Escuchando... Di "sí, ya la tomé", "repite" o "ayuda".');
+    setVoiceFeedback('Escuchando... Diga "sí, ya la tomé", "repite" o "ayuda".');
 
     stopMicRef.current = listenForSpanishConfirmation(
       async (transcript) => {
@@ -143,7 +135,7 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
     );
   };
 
-  const handleRecordForTranscribe = async () => {
+  const handleRecordAudio = async () => {
     if (!dose) return;
     if (recordingAudio && stopRecRef.current) {
       stopRecRef.current();
@@ -152,7 +144,7 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
     stopRingtone();
     stopAllSpeech();
     setRecordingAudio(true);
-    setVoiceFeedback('Grabando clip de 4 segundos para Amazon Transcribe...');
+    setVoiceFeedback('Grabando su nota de voz por 4 segundos...');
     const rec = startAudioClipRecording(4000);
     stopRecRef.current = rec.stop;
     try {
@@ -164,7 +156,7 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
         setVoiceFeedback(`${res.transcript ? `${res.transcript} — ` : ''}${res.reply_text}`);
       }
     } catch (err) {
-      setVoiceFeedback(err instanceof Error ? err.message : 'Error grabando audio.');
+      setVoiceFeedback(err instanceof Error ? err.message : 'No se pudo grabar el audio.');
     } finally {
       setRecordingAudio(false);
       stopRecRef.current = null;
@@ -194,43 +186,28 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
           <div className="row-wrap">
             <span className="call-ring-badge">
               <PhoneIncoming size={18} aria-hidden="true" />
-              <span>Llamada proactiva Tomasita</span>
+              <span>Llamada de Tomasita</span>
             </span>
           </div>
           <button
             type="button"
             className="btn btn-compact"
-            aria-label="Ocultar ventana de llamada (el temporizador sigue activo)"
+            aria-label="Cerrar ventana de llamada"
             onClick={onDismissLocal}
           >
             <X size={19} aria-hidden="true" />
+            <span>Cerrar</span>
           </button>
         </div>
 
         <h1 id="incoming-call-title" className="dialog-title">
-          ¡Hora de tu medicina, {patientName.split('(')[0].trim()}!
+          Hola, {patientFirst}. Es hora de su medicina.
         </h1>
 
         {dose && (
           <>
-            <div className="banner banner-warn">
-              <AlertTriangle size={22} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <div className="stack-sm" style={{ flex: 1 }}>
-                <span>
-                  <strong>Si no confirmas en {secondsLeft} segundos</strong>, avisaremos automáticamente a tu
-                  familiar vía Amazon SNS.
-                </span>
-                <progress
-                  className="tomasita-progress"
-                  max={Math.max(1, dose.wait_seconds)}
-                  value={secondsLeft}
-                  aria-label="Tiempo restante antes de avisar a la familia"
-                />
-              </div>
-            </div>
-
             <div className="patient-hero-card stack-sm">
-              <span className="badge">{dose.scheduled_time} hrs</span>
+              <span className="badge">Toma de las {formatHumanTime(dose.scheduled_time)}</span>
               <p className="patient-med-name">{dose.medication_name}</p>
               <div>
                 <span className={`pill-box-emblem ${getBoxSwatchClass(dose.packaging_description)}`}>
@@ -243,11 +220,24 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
               <p className="patient-easy-text">{dose.instructions_easy}</p>
             </div>
 
-            <div className="transcript-box">
-              <strong>Lo que dice la llamada (Amazon Polly):</strong>
-              <p className="easy-read-copy" style={{ margin: '0.35rem 0 0' }}>
-                {dose.spoken_prompt}
-              </p>
+            {/* Acción principal visible arriba, sin tener que desplazar la pantalla */}
+            <button
+              type="button"
+              autoFocus
+              className="btn btn-success btn-giant"
+              disabled={busy}
+              onClick={() => void onConfirmButton(dose.dose_id)}
+            >
+              <CheckCircle2 size={26} aria-hidden="true" />
+              <span>Sí, ya tomé esta pastilla</span>
+            </button>
+
+            <div className="banner" role="note">
+              <HeartHandshake size={22} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>
+                Tómese su tiempo. Si no puede confirmar ahora, avisaremos con calma a <strong>{caregiverFirst}</strong>{' '}
+                para que se comunique con usted.
+              </span>
             </div>
 
             {voiceFeedback && (
@@ -257,22 +247,11 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
             )}
 
             <div className="stack-sm">
-              <button
-                type="button"
-                autoFocus
-                className="btn btn-success btn-giant"
-                disabled={busy}
-                onClick={() => void onConfirmButton(dose.dose_id)}
-              >
-                <CheckCircle2 size={26} aria-hidden="true" />
-                <span>Sí, ya la tomé (1 toque, sin hablar)</span>
-              </button>
-
               <div className="grid-2">
                 <button
                   type="button"
                   className="btn btn-primary"
-                  style={{ minBlockSize: '3.6rem' }}
+                  style={{ minBlockSize: '3.5rem' }}
                   disabled={busy}
                   onClick={() => onOpenCameraVerifier(dose)}
                 >
@@ -283,17 +262,17 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
                 <button
                   type="button"
                   className="btn"
-                  style={{ minBlockSize: '3.6rem' }}
+                  style={{ minBlockSize: '3.5rem' }}
                   disabled={busy || listening || recordingAudio}
                   onClick={handleStartMic}
                 >
                   <Mic size={22} aria-hidden="true" />
                   <span>
                     {listening
-                      ? 'Escuchando tu voz...'
+                      ? 'Escuchando su voz...'
                       : isSpeechRecognitionSupported()
                         ? 'Responder hablando (opcional)'
-                        : 'Simular respuesta abajo'}
+                        : 'Escribir respuesta abajo'}
                   </span>
                 </button>
               </div>
@@ -306,55 +285,58 @@ export const IncomingCallDialog: React.FC<IncomingCallDialogProps> = ({
                 onClick={() => void onRepeatSpeech(dose.spoken_prompt)}
               >
                 <Volume2 size={20} aria-hidden="true" />
-                <span>Repetir indicaciones en voz alta</span>
+                <span>Volver a escuchar indicaciones</span>
               </button>
 
               <button
                 type="button"
                 className="btn btn-danger"
-                style={{ minBlockSize: '3.6rem' }}
+                style={{ minBlockSize: '3.5rem' }}
                 disabled={busy}
                 onClick={() => void onRequestHelp(dose.dose_id)}
               >
                 <AlertTriangle size={22} aria-hidden="true" />
-                <span>No estoy segura — avisar a mi familia ahora</span>
+                <span>Tengo dudas — avisar a mi familiar</span>
               </button>
             </div>
 
+            <div className="transcript-box">
+              <strong>Indicaciones leídas en voz alta:</strong>
+              <p className="easy-read-copy" style={{ margin: '0.35rem 0 0' }}>
+                {dose.spoken_prompt}
+              </p>
+            </div>
+
             <details className="details-panel">
-              <summary>Más opciones de voz (Amazon Transcribe / prueba escrita)</summary>
+              <summary>Más opciones para responder</summary>
               <div className="stack-sm" style={{ marginTop: '0.7rem' }}>
                 {isAudioRecordingSupported() && (
                   <button
                     type="button"
                     className="btn"
                     disabled={busy || listening}
-                    onClick={() => void handleRecordForTranscribe()}
+                    onClick={() => void handleRecordAudio()}
                   >
                     <Mic size={19} aria-hidden="true" />
-                    <span>
-                      {recordingAudio
-                        ? 'Grabando... Toca para enviar audio'
-                        : 'Grabar clip de voz real (Amazon Transcribe)'}
-                    </span>
+                    <span>{recordingAudio ? 'Grabando... Toque para enviar audio' : 'Grabar nota de voz'}</span>
                   </button>
                 )}
 
                 <form onSubmit={handleManualVoiceSubmit} className="row-wrap">
                   <label htmlFor="call-voice-fallback" className="visually-hidden">
-                    Simular frase de respuesta por voz
+                    Escribir respuesta de confirmación
                   </label>
                   <input
                     id="call-voice-fallback"
                     type="text"
                     className="field-input"
                     style={{ flex: 1, minInlineSize: '12rem' }}
-                    placeholder='Prueba de voz escrita: "sí, ya la tomé" o "ayuda"'
+                    placeholder='Escriba aquí: "sí, ya la tomé" o "ayuda"'
                     value={manualPhrase}
                     onChange={(e) => setManualPhrase(e.target.value)}
                   />
                   <button type="submit" className="btn" disabled={busy || !manualPhrase.trim()}>
-                    Enviar frase
+                    Enviar respuesta
                   </button>
                 </form>
               </div>

@@ -10,7 +10,9 @@ from typing import Any
 from .config import Settings
 from .models import (
     DoseEvent,
+    InteractionAlert,
     Medication,
+    PatientProfile,
     PillVerificationResult,
     PrescriptionRecord,
     TelemetryEvent,
@@ -46,6 +48,123 @@ SAMPLE_BOX_FILES = {
 }
 
 
+NOT_STATED = "Sin indicar"
+TIME_PATTERN = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+# Palabras que van delante de una cantidad en mg pero no son medicamentos.
+_NOT_DRUG_WORDS = {
+    "tableta", "tabletas", "capsula", "capsulas", "comprimido", "comprimidos", "dosis", "tomar", "toma",
+    "cada", "gotas", "sobre", "sobres", "ampolla", "horas", "dias", "maximo", "total", "diario", "diaria",
+    "dia", "presentacion", "concentracion", "contenido", "pastilla", "pastillas", "unidad", "unidades",
+    "caja", "blanca", "blanco", "gris", "azul", "verde", "roja", "rojo", "naranja", "morada", "morado",
+    "amarilla", "amarillo", "rosada", "rosa", "celeste", "negra", "plateada", "dorada",
+}
+
+
+def normalize_time(raw: str) -> str:
+    """'8:00' -> '08:00'. Rechaza lo que no sea una hora real de 00:00 a 23:59."""
+    match = TIME_PATTERN.fullmatch(str(raw).strip())
+    if not match:
+        raise ValueError(
+            f"La hora '{raw}' no es válida. Escríbala de 00:00 a 23:59 (por ejemplo 08:00 o 20:30)."
+        )
+    return f"{int(match.group(1)):02d}:{match.group(2)}"
+
+
+def find_unrecognized_items(text: str, meds: list[dict[str, Any]]) -> list[str]:
+    """Cantidades con nombre ("Enalapril 10 mg") que no terminaron en ningún medicamento extraído."""
+    known = normalize_text(" ".join(f"{m.get('name', '')} {m.get('active_ingredient', '')}" for m in meds))
+    found: list[str] = []
+    pattern = r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{4,})\s+(\d+(?:[.,]\d+)?)\s*(mg|mcg|g|ml|ui)\b"
+    for match in re.finditer(pattern, text or "", re.IGNORECASE):
+        word = normalize_text(match.group(1))
+        if word in _NOT_DRUG_WORDS or word in known:
+            continue
+        item = f"{match.group(1)} {match.group(2)} {match.group(3)}"
+        if item not in found:
+            found.append(item)
+    return found
+
+
+def _collect_unrecognized_items(ocr_text: str, extracted: dict[str, Any]) -> list[str]:
+    """Unifica fragmentos no leídos prefiriendo el nombre + dosis cuando aparece dentro del segmento."""
+    meds = extracted.get("medications", [])
+    tokens = find_unrecognized_items(ocr_text, meds)
+    norm_tokens = [normalize_text(tok) for tok in tokens]
+    items: list[str] = list(tokens)
+    for raw in extracted.get("unrecognized_segments", []):
+        seg = str(raw).strip()
+        if not seg:
+            continue
+        seg_norm = normalize_text(seg)
+        if any(tok in seg_norm for tok in norm_tokens):
+            continue
+        if seg not in items:
+            items.append(seg)
+    return items
+
+
+def _sanitize_free_text_extraction(ocr_text: str, extracted: dict[str, Any], is_free_text: bool) -> bool:
+    """En texto escrito a mano (sin imagen ni muestra), evita rellenar médico o caja inventados."""
+    norm_text = normalize_text(ocr_text)
+    text_has_box = "caja" in norm_text or "empaque" in norm_text
+    text_has_doctor = bool(re.search(r"\b(dr|dra|doctor|doctora|m[eé]dico)\b\.?", norm_text))
+    if is_free_text and not text_has_doctor:
+        extracted["doctor_name"] = ""
+    if is_free_text and not extracted.get("specialty"):
+        extracted["specialty"] = ""
+    return text_has_box
+
+
+_MG_PATTERN = re.compile(r"(\d+(?:[.,]\d+)?)\s*mg\b", re.IGNORECASE)
+
+
+def _mg_values(text: str) -> list[str]:
+    values: list[str] = []
+    for raw in _MG_PATTERN.findall(text or ""):
+        value = f"{float(raw.replace(',', '.')):g}"
+        if value not in values:
+            values.append(value)
+    return values
+
+
+def check_printed_dose(result: dict[str, Any], ocr_text: str, expected_med: Medication | None) -> dict[str, Any]:
+    """Una caja del medicamento correcto pero de otra dosis no es "correcta".
+
+    Si la receta dice 800 mg y la caja impresa dice 400 mg, el resultado es MISMATCH; si la dosis impresa
+    no se puede leer, DOSE_UNCONFIRMED en vez de aprobar.
+    """
+    if result.get("verdict") != "MATCH" or not expected_med:
+        return result
+    expected = _mg_values(f"{expected_med.name} {expected_med.dosage}")
+    if not expected:
+        return result
+    printed = _mg_values(ocr_text)
+    if expected[0] in printed:
+        return result
+    detected = str(result.get("detected_medication") or expected_med.active_ingredient)
+    if printed:
+        shown = " / ".join(f"{v} mg" for v in printed)
+        return {
+            **result,
+            "verdict": "MISMATCH",
+            "detected_medication": f"{detected} (la caja dice {shown})",
+            "easy_read_message": (
+                f"¡Cuidado! Es {expected_med.active_ingredient}, pero la caja dice {shown} y a usted le toca "
+                f"{expected[0]} mg. No la tome; llame a su familiar."
+            ),
+            "safety_note": "La dosis impresa en la caja no coincide con la receta.",
+        }
+    return {
+        **result,
+        "verdict": "DOSE_UNCONFIRMED",
+        "easy_read_message": (
+            f"Parece {expected_med.active_ingredient}, pero no pude leer la dosis en la caja. "
+            f"Acerque la cara de la caja donde dice los mg, o pregunte a su familiar antes de tomarla."
+        ),
+        "safety_note": f"No se pudo confirmar la dosis impresa (la receta indica {expected[0]} mg).",
+    }
+
+
 def decode_base64_payload(raw_b64: str) -> tuple[bytes, str]:
     text = (raw_b64 or "").strip()
     mime_type = "image/png"
@@ -70,12 +189,40 @@ class TomasitaApp:
         self.clinical_rag = ClinicalRAGService(self.settings)
 
     @staticmethod
-    def _build_spoken_prompt(patient_name: str, time_slot: str, med: Medication) -> str:
+    def _format_human_time(time_slot: str) -> str:
+        text = (time_slot or "").strip()
+        if not text or normalize_text(text) == "a demanda":
+            return "cuando tenga molestia (a demanda)"
+        match = TIME_PATTERN.fullmatch(text)
+        if not match:
+            return text
+        hh = int(match.group(1))
+        mm = int(match.group(2))
+        mm_str = f"{mm:02d}"
+        if hh == 0:
+            return f"12:{mm_str} de la noche"
+        if hh < 12:
+            return f"{hh}:{mm_str} de la mañana"
+        if hh == 12:
+            return f"12:{mm_str} del mediodía"
+        if hh < 19:
+            return f"{hh - 12}:{mm_str} de la tarde"
+        return f"{hh - 12}:{mm_str} de la noche"
+
+    @classmethod
+    def _build_spoken_prompt(cls, patient_name: str, time_slot: str, med: Medication) -> str:
         first_name = (patient_name or "Paciente").split("(")[0].strip()
+        human_time = cls._format_human_time(time_slot)
+        pack = (med.packaging_description or "").strip()
+        pack_sentence = (
+            f"Busque la {pack}. "
+            if pack and not pack.lower().startswith(NOT_STATED.lower())
+            else "Revise la etiqueta de la caja antes de tomarla. "
+        )
         return (
-            f"Hola {first_name}. Son las {time_slot}. Te toca tomar {med.name}, {med.dosage}. "
-            f"Es la {med.packaging_description}. {med.instructions_easy} "
-            "Cuando la tomes, dime: 'sí, ya la tomé'."
+            f"Hola {first_name}. Le corresponde su toma de las {human_time}: {med.name}, {med.dosage}. "
+            f"{pack_sentence}{med.instructions_easy} "
+            "Cuando la tome, toque el botón verde o diga: 'sí, ya la tomé'."
         )
 
     @property
@@ -108,10 +255,16 @@ class TomasitaApp:
                 return 200, self.get_rag_audit()
             if verb == "POST" and clean_path == "/api/rag/ask":
                 return 200, self.ask_rag_question(payload)
+            if verb == "POST" and clean_path == "/api/prescriptions/preview":
+                return 200, self.preview_prescription(payload)
             if verb == "POST" and clean_path == "/api/prescriptions/analyze":
                 return 200, self.analyze_prescription(payload)
             if verb == "POST" and clean_path == "/api/medications":
                 return 200, self.create_manual_medication(payload)
+
+            approve_match = re.fullmatch(r"/api/medications/([^/]+)/approve", clean_path)
+            if verb == "POST" and approve_match:
+                return 200, self.approve_medication(approve_match.group(1), payload)
             if verb == "POST" and clean_path == "/api/pills/verify":
                 return 200, self.verify_pill(payload)
             if verb == "POST" and clean_path == "/api/voice/speak":
@@ -138,13 +291,15 @@ class TomasitaApp:
                 return 200, self.reschedule_dose(reschedule_match.group(1), payload)
 
             # Dynamic dose routes: /api/doses/{doseId}/{action}
-            match = re.fullmatch(r"/api/doses/([^/]+)/(trigger-call|confirm|help)", clean_path)
+            match = re.fullmatch(r"/api/doses/([^/]+)/(trigger-call|confirm|undo-confirm|help)", clean_path)
             if verb == "POST" and match:
                 dose_id, action = match.group(1), match.group(2)
                 if action == "trigger-call":
                     return 200, self.trigger_dose_call(dose_id, payload)
                 if action == "confirm":
                     return 200, self.confirm_dose(dose_id, payload)
+                if action == "undo-confirm":
+                    return 200, self.undo_confirm_dose(dose_id, payload)
                 if action == "help":
                     return 200, self.request_help(dose_id, payload)
 
@@ -181,7 +336,12 @@ class TomasitaApp:
         telemetry = self.store.list_telemetry(pid)
 
         ringing_dose = next((d for d in doses if d.status == "RINGING"), None)
-        next_dose = ringing_dose or next((d for d in doses if d.status == "SCHEDULED"), None) or (doses[0] if doses else None)
+        next_dose = (
+            ringing_dose
+            or next((d for d in doses if d.status == "SCHEDULED"), None)
+            or next((d for d in doses if d.status != "ON_HOLD"), None)
+            or (doses[0] if doses else None)
+        )
 
         confirmed_count = sum(1 for d in doses if d.status == "CONFIRMED")
         escalated_count = sum(1 for d in doses if d.status in ("ESCALATED", "HELP_REQUESTED"))
@@ -216,6 +376,8 @@ class TomasitaApp:
                 "total_prescriptions": len(prescriptions),
                 "total_medications": len(medications),
                 "total_interactions": len(interactions),
+                "total_safety_alerts": clinical_audit["total_safety_alerts"],
+                "pending_review_count": sum(1 for m in medications if m.review_status == "PENDING_REVIEW"),
                 "rag_critical_alerts": clinical_audit["critical_count"],
                 "rag_safety_score": clinical_audit["safety_score"],
                 "total_doses": len(doses),
@@ -259,7 +421,7 @@ class TomasitaApp:
                 pid,
                 "Amazon S3",
                 "Receta almacenada de forma privada",
-                f"Objeto guardado en {s3_key}",
+                "Documento guardado de forma cifrada en almacenamiento privado.",
             )
 
         ocr_result = self.textract.extract_text(
@@ -293,51 +455,107 @@ class TomasitaApp:
         existing_doses = self.store.list_doses(pid)
         existing_dose_keys = {(d.medication_id, d.scheduled_time) for d in existing_doses}
 
+        # Typed text (no photo, no sample): whatever the text does not say must not be invented.
+        is_free_text = bool(manual_text) and not image_bytes and not sample_id
+        text_has_box = _sanitize_free_text_extraction(ocr_text, extracted, is_free_text)
+
+        unrecognized = _collect_unrecognized_items(ocr_text, extracted)
+        if unrecognized:
+            self._log(
+                pid,
+                extracted.get("engine", "Motor de lectura"),
+                f"No se pudo leer {len(unrecognized)} elemento(s) de la receta",
+                "Requiere revisión manual: " + ", ".join(unrecognized),
+            )
+
+        meds_override = payload.get("medications_override")
+        if isinstance(meds_override, list) and meds_override:
+            extracted["medications"] = meds_override
+
         added_med_ids: list[str] = []
         created_doses: list[DoseEvent] = []
+        # (medicamento, tomas nuevas, motivos de revisión por datos incompletos, es nuevo)
+        pending_items: list[tuple[Medication, list[DoseEvent], list[str], bool]] = []
         for raw_med in extracted.get("medications", []):
             med_name = str(raw_med.get("name", "Medicamento")).strip()
-            specialty = str(extracted.get("specialty", "Medicina General")).strip()
-            dedup_key = (normalize_text(med_name), normalize_text(specialty))
+            specialty = str(raw_med.get("specialty") or extracted.get("specialty") or "").strip()
+            doctor_for_med = str(raw_med.get("doctor_name") or extracted.get("doctor_name") or NOT_STATED).strip()
+            dedup_key = (normalize_text(med_name), normalize_text(specialty or "sin-esp"))
+            data_reasons: list[str] = []
+            is_new = dedup_key not in existing_by_key
 
-            if dedup_key in existing_by_key:
+            if not is_new:
                 med = existing_by_key[dedup_key]
             else:
+                as_needed = bool(raw_med.get("as_needed", False))
+                duration_days = raw_med.get("duration_days")
+                raw_times = [str(t).strip() for t in (raw_med.get("schedule_times") or []) if str(t).strip()]
+                valid_times: list[str] = []
+                for t in raw_times:
+                    if normalize_text(t) == "a demanda":
+                        as_needed = True
+                    else:
+                        try:
+                            valid_times.append(normalize_time(t))
+                        except ValueError:
+                            pass
+
+                missing_fields = list(raw_med.get("missing_fields") or [])
+                pack_raw = str(raw_med.get("packaging_description") or "").strip()
+                has_real_box = bool(pack_raw) and not pack_raw.startswith(NOT_STATED)
+
+                if is_free_text and not meds_override:
+                    if not valid_times and not as_needed and "horario exacto" not in missing_fields:
+                        missing_fields.append("horario exacto")
+                    if (not text_has_box or not has_real_box) and "empaque o color de caja" not in missing_fields:
+                        missing_fields.append("empaque o color de caja")
+                else:
+                    if not valid_times and not as_needed and "horario exacto" not in missing_fields:
+                        missing_fields.append("horario exacto")
+                    if not has_real_box and "empaque o color de caja" not in missing_fields:
+                        missing_fields.append("empaque o color de caja")
+
+                if "horario exacto" in missing_fields and not valid_times and not as_needed:
+                    data_reasons.append("Falta confirmar el horario exacto antes de activar llamadas.")
+                if "empaque o color de caja" in missing_fields and not has_real_box:
+                    data_reasons.append("Falta confirmar el color de la caja para la verificación visual.")
+
+                pack_desc = pack_raw if has_real_box else f"{NOT_STATED}: confirme el color de la caja"
+                box_hint = str(raw_med.get("box_color_hint") or (pack_raw if has_real_box else "")).strip()
+                schedule_list = ["A demanda"] if as_needed else valid_times
                 med = Medication(
                     medication_id=new_id("med"),
                     patient_id=pid,
                     prescription_id=prescription_id,
                     name=med_name,
                     active_ingredient=str(raw_med.get("active_ingredient", med_name)).strip(),
-                    dosage=str(raw_med.get("dosage", "1 tableta")).strip(),
-                    frequency_label=str(raw_med.get("frequency_label", "Cada 24 horas")).strip(),
-                    schedule_times=[str(t).strip() for t in raw_med.get("schedule_times", ["08:00"]) if str(t).strip()]
-                    or ["08:00"],
-                    instructions_easy=str(raw_med.get("instructions_easy", f"Toma {med_name}")).strip(),
+                    dosage=str(raw_med.get("dosage", "")).strip(),
+                    frequency_label=str(
+                        raw_med.get("frequency_label")
+                        or ("Solo si hay dolor (a demanda)" if as_needed else "Horario pendiente")
+                    ).strip(),
+                    schedule_times=schedule_list,
+                    instructions_easy=str(raw_med.get("instructions_easy", f"Tome {med_name}")).strip(),
                     take_with_food=bool(raw_med.get("take_with_food", False)),
-                    packaging_description=str(raw_med.get("packaging_description", "Caja original")).strip(),
-                    doctor_name=str(extracted.get("doctor_name", "Médico")).strip(),
+                    packaging_description=pack_desc,
+                    doctor_name=doctor_for_med,
                     specialty=specialty,
-                    box_color_hint=str(raw_med.get("box_color_hint", "empaque original")).strip(),
+                    box_color_hint=box_hint,
+                    as_needed=as_needed,
+                    duration_days=int(duration_days) if isinstance(duration_days, (int, float)) else None,
+                    missing_fields=list(dict.fromkeys(missing_fields)),
                 )
                 self.store.save_medication(med)
                 existing_by_key[dedup_key] = med
 
             added_med_ids.append(med.medication_id)
 
+            new_doses: list[DoseEvent] = []
             for time_slot in med.schedule_times:
                 if (med.medication_id, time_slot) in existing_dose_keys:
                     continue
-                dose_id = new_id("dose")
-                spoken_prompt = self._build_spoken_prompt(patient.patient_name, time_slot, med)
-                scheduler_name = self.workflow.schedule_daily_reminder(
-                    dose_id=dose_id,
-                    patient_id=pid,
-                    scheduled_time=time_slot,
-                    wait_seconds=patient.demo_wait_seconds,
-                )
                 dose = DoseEvent(
-                    dose_id=dose_id,
+                    dose_id=new_id("dose"),
                     patient_id=pid,
                     medication_id=med.medication_id,
                     medication_name=med.name,
@@ -345,25 +563,28 @@ class TomasitaApp:
                     scheduled_time=time_slot,
                     packaging_description=med.packaging_description,
                     instructions_easy=med.instructions_easy,
-                    spoken_prompt=spoken_prompt,
+                    spoken_prompt=self._build_spoken_prompt(patient.patient_name, time_slot, med),
+                    status="AS_NEEDED" if med.as_needed else "SCHEDULED",
+                    as_needed=med.as_needed,
                     wait_seconds=patient.demo_wait_seconds,
-                    scheduler_name=scheduler_name,
                 )
-                self.store.save_dose(dose)
                 existing_dose_keys.add((med.medication_id, time_slot))
+                new_doses.append(dose)
                 created_doses.append(dose)
+            pending_items.append((med, new_doses, data_reasons, is_new))
 
         prescription = PrescriptionRecord(
             prescription_id=prescription_id,
             patient_id=pid,
-            specialty=str(extracted.get("specialty", "Medicina General")),
-            doctor_name=str(extracted.get("doctor_name", "Médico Tratante")),
-            clinic_name=str(extracted.get("clinic_name", "Clínica Demo")),
-            issued_date=str(extracted.get("issued_date", "2026-12-13")),
+            specialty=str(extracted.get("specialty") or ""),
+            doctor_name=str(extracted.get("doctor_name") or "").strip() or NOT_STATED,
+            clinic_name=str(extracted.get("clinic_name") or ""),
+            issued_date=str(extracted.get("issued_date") or utc_now_iso()[:10]),
             s3_key=s3_key,
             ocr_text=ocr_text,
             easy_read_summary=str(extracted.get("easy_read_summary", "")),
             medication_ids=added_med_ids,
+            unrecognized_segments=unrecognized,
         )
         self.store.save_prescription(prescription)
 
@@ -392,21 +613,269 @@ class TomasitaApp:
             rag_audit["overall_summary"],
         )
 
+        scheduled, held, held_names = self._settle_new_medications(patient, pending_items, rag_audit, interactions)
         self._log(
             pid,
             "Amazon DynamoDB + EventBridge Scheduler",
             "Plan diario unificado y tomas programadas",
-            f"{len(all_meds)} medicamentos consolidados y {len(created_doses)} toma(s) nueva(s) programadas.",
+            f"{len(all_meds)} medicamentos consolidados, {scheduled} toma(s) nueva(s) programadas"
+            + (f" y {held} en pausa hasta que el cuidador revise: {', '.join(held_names)}." if held else "."),
         )
 
         return {
             "prescription": prescription.to_dict(),
             "new_interactions": [a.to_dict() for a in interactions],
             "clinical_audit": rag_audit,
+            "unrecognized_items": unrecognized,
+            "held_medications": held_names,
             "dashboard": self.get_dashboard(pid),
         }
 
+    def _hold_reasons(
+        self, med: Medication, audit: dict[str, Any], interactions: list[InteractionAlert]
+    ) -> list[str]:
+        """Motivos clínicos graves por los que un medicamento nuevo no debe programarse sin revisión."""
+        reasons: list[str] = []
+        for item in audit.get("medication_audits", []):
+            if item.get("medication_id") == med.medication_id and item.get("validation_status") == "NEGLIGENCE_ALERT":
+                reasons.append(f"Riesgo grave: {item.get('validation_summary') or 'dosis no segura para su edad'}")
+        for alert in interactions:
+            if alert.severity == "HIGH" and med.name in (alert.medication_a, alert.medication_b):
+                reasons.append(f"Cruce peligroso: {alert.title}")
+        med_norm = normalize_text(med.name)
+        for finding in audit.get("findings", []):
+            if (
+                finding.get("severity") == "CRITICAL"
+                and finding.get("category") == "DUPLICATE_THERAPY"
+                and med_norm in normalize_text(str(finding.get("medication_name", "")))
+            ):
+                reasons.append(f"Riesgo grave: {finding.get('title')}")
+        return list(dict.fromkeys(reasons))
+
+    def _settle_new_medications(
+        self,
+        patient: PatientProfile,
+        items: list[tuple[Medication, list[DoseEvent], list[str], bool]],
+        audit: dict[str, Any],
+        interactions: list[InteractionAlert],
+    ) -> tuple[int, int, list[str]]:
+        """Programa las tomas nuevas, o las deja en pausa (ON_HOLD) si el medicamento necesita revisión."""
+        scheduled = held = 0
+        held_names: list[str] = []
+        for med, doses, data_reasons, is_new in items:
+            reasons = data_reasons + (self._hold_reasons(med, audit, interactions) if is_new else [])
+            if reasons or med.review_status == "PENDING_REVIEW":
+                if reasons:
+                    med.review_status = "PENDING_REVIEW"
+                    med.review_reasons = list(dict.fromkeys(med.review_reasons + reasons))
+                    self.store.save_medication(med)
+                if med.name not in held_names:
+                    held_names.append(med.name)
+                for dose in doses:
+                    dose.status = "ON_HOLD"
+                    dose.scheduler_name = None
+                    self.store.save_dose(dose)
+                held += len(doses)
+                continue
+            for dose in doses:
+                if dose.as_needed or med.as_needed:
+                    dose.status = "AS_NEEDED"
+                    dose.scheduler_name = None
+                else:
+                    dose.scheduler_name = self.workflow.schedule_daily_reminder(
+                        dose_id=dose.dose_id,
+                        patient_id=dose.patient_id,
+                        scheduled_time=dose.scheduled_time,
+                        wait_seconds=patient.demo_wait_seconds,
+                    )
+                self.store.save_dose(dose)
+            scheduled += len(doses)
+        return scheduled, held, held_names
+
+    def preview_prescription(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Analiza texto o imagen de receta SIN guardar en BD para revisión explícita del cuidador."""
+        pid = payload.get("patient_id") or self.settings.default_patient_id
+        patient = self.store.get_patient(pid)
+        sample_id = (payload.get("sample_id") or "").strip().lower() or None
+        manual_text = (payload.get("manual_text") or "").strip() or None
+        image_b64 = payload.get("image_base64")
+        filename = payload.get("filename") or SAMPLE_PRESCRIPTION_FILES.get(sample_id or "", "receta.png")
+
+        image_bytes: bytes | None = None
+        if image_b64:
+            image_bytes, _ = decode_base64_payload(image_b64)
+        elif sample_id and sample_id in SAMPLE_PRESCRIPTION_FILES:
+            image_bytes = self.s3.load_sample_bytes(SAMPLE_PRESCRIPTION_FILES[sample_id])
+
+        if not image_bytes and not manual_text and not sample_id:
+            raise ValueError("Suba una foto de receta o escriba el texto para revisarlo.")
+
+        ocr_res = self.textract.extract_text(
+            image_bytes=image_bytes,
+            sample_id=sample_id,
+            manual_text=manual_text,
+            kind="prescription",
+            filename_hint=filename,
+        )
+        existing_meds = self.store.list_medications(pid)
+        extracted = self.bedrock.extract_prescription(ocr_text=ocr_res["text"], existing_meds=existing_meds)
+        is_free_text = bool(manual_text) and not image_bytes and not sample_id
+        _sanitize_free_text_extraction(ocr_res["text"], extracted, is_free_text)
+        unrecognized = _collect_unrecognized_items(ocr_res["text"], extracted)
+
+        # Project potential interactions and clinical audit without persisting
+        projected_meds = list(existing_meds)
+        for idx, raw_med in enumerate(extracted.get("medications", [])):
+            projected_meds.append(
+                Medication(
+                    medication_id=f"preview-{idx}",
+                    patient_id=pid,
+                    prescription_id="preview",
+                    name=str(raw_med.get("name", "")).strip(),
+                    active_ingredient=str(raw_med.get("active_ingredient", "")).strip(),
+                    dosage=str(raw_med.get("dosage", "")).strip(),
+                    frequency_label=str(raw_med.get("frequency_label", "")).strip(),
+                    schedule_times=[str(t) for t in (raw_med.get("schedule_times") or [])],
+                    instructions_easy=str(raw_med.get("instructions_easy", "")).strip(),
+                    take_with_food=bool(raw_med.get("take_with_food", False)),
+                    packaging_description=str(raw_med.get("packaging_description", "")).strip(),
+                    doctor_name=str(extracted.get("doctor_name", "")).strip(),
+                    specialty=str(extracted.get("specialty", "")).strip(),
+                    box_color_hint=str(raw_med.get("box_color_hint", "")).strip(),
+                    as_needed=bool(raw_med.get("as_needed", False)),
+                )
+            )
+        proj_interactions = detect_interactions(pid, projected_meds)
+        proj_audit = self.clinical_rag.audit_regimen(patient, projected_meds, proj_interactions)
+
+        return {
+            "ocr_text": ocr_res["text"],
+            "ocr_engine": ocr_res["engine"],
+            "extraction_engine": extracted.get("engine", ""),
+            "specialty": str(extracted.get("specialty") or ""),
+            "doctor_name": str(extracted.get("doctor_name") or "").strip() or NOT_STATED,
+            "clinic_name": str(extracted.get("clinic_name") or ""),
+            "issued_date": str(extracted.get("issued_date") or ""),
+            "easy_read_summary": str(extracted.get("easy_read_summary") or ""),
+            "medications": extracted.get("medications", []),
+            "unrecognized_segments": unrecognized,
+            "projected_interactions": [a.to_dict() for a in proj_interactions],
+            "projected_audit": proj_audit,
+        }
+
+    def approve_medication(self, medication_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """El cuidador revisó las alertas/datos faltantes y aprueba el medicamento: se programa con seguridad."""
+        pid = payload.get("patient_id") or self.settings.default_patient_id
+        med = next((m for m in self.store.list_medications(pid) if m.medication_id == medication_id), None)
+        if not med:
+            raise ValueError(f"Medicamento no encontrado: {medication_id}")
+        patient = self.store.get_patient(pid)
+
+        if "packaging_description" in payload and str(payload["packaging_description"]).strip():
+            med.packaging_description = str(payload["packaging_description"]).strip()
+            med.box_color_hint = med.packaging_description
+        if "doctor_name" in payload and str(payload["doctor_name"]).strip():
+            med.doctor_name = str(payload["doctor_name"]).strip()
+        if "specialty" in payload and str(payload["specialty"]).strip():
+            med.specialty = str(payload["specialty"]).strip()
+        if "as_needed" in payload:
+            med.as_needed = bool(payload["as_needed"])
+
+        if "schedule_times" in payload:
+            raw_times = payload.get("schedule_times")
+            if isinstance(raw_times, str):
+                parsed_times = [t.strip() for t in raw_times.split(",") if t.strip()]
+            elif isinstance(raw_times, list):
+                parsed_times = [str(t).strip() for t in raw_times if str(t).strip()]
+            else:
+                parsed_times = []
+            if med.as_needed:
+                med.schedule_times = ["A demanda"]
+                med.frequency_label = "Solo si hay dolor (a demanda)"
+            else:
+                if not parsed_times:
+                    raise ValueError("Indique al menos un horario válido (00:00 a 23:59) para aprobar esta medicina.")
+                med.schedule_times = list(dict.fromkeys(normalize_time(t) for t in parsed_times))
+                med.frequency_label = (
+                    "1 vez al día" if len(med.schedule_times) == 1 else f"{len(med.schedule_times)} veces al día"
+                )
+
+        if not med.as_needed and not med.schedule_times:
+            raise ValueError("Falta indicar el horario exacto antes de aprobar y programar este medicamento.")
+
+        reviewed = med.review_reasons
+        med.review_status = "APPROVED"
+        med.review_reasons = []
+        med.missing_fields = []
+        self.store.save_medication(med)
+
+        existing_med_doses = [d for d in self.store.list_doses(pid) if d.medication_id == medication_id]
+        count = 0
+        if "schedule_times" in payload or not existing_med_doses:
+            # Replace held/incomplete doses with newly approved schedule
+            self.store.delete_doses_for_medication(pid, medication_id)
+            for slot in med.schedule_times:
+                dose_id = new_id("dose")
+                sched_name = (
+                    None
+                    if med.as_needed
+                    else self.workflow.schedule_daily_reminder(
+                        dose_id=dose_id,
+                        patient_id=pid,
+                        scheduled_time=slot,
+                        wait_seconds=patient.demo_wait_seconds,
+                    )
+                )
+                self.store.save_dose(
+                    DoseEvent(
+                        dose_id=dose_id,
+                        patient_id=pid,
+                        medication_id=med.medication_id,
+                        medication_name=med.name,
+                        dosage=med.dosage,
+                        scheduled_time=slot,
+                        packaging_description=med.packaging_description,
+                        instructions_easy=med.instructions_easy,
+                        spoken_prompt=self._build_spoken_prompt(patient.patient_name, slot, med),
+                        status="AS_NEEDED" if med.as_needed else "SCHEDULED",
+                        as_needed=med.as_needed,
+                        wait_seconds=patient.demo_wait_seconds,
+                        scheduler_name=sched_name,
+                    )
+                )
+                count += 1
+        else:
+            for dose in existing_med_doses:
+                dose.packaging_description = med.packaging_description
+                dose.spoken_prompt = self._build_spoken_prompt(patient.patient_name, dose.scheduled_time, med)
+                if dose.as_needed or med.as_needed:
+                    dose.status = "AS_NEEDED"
+                    dose.scheduler_name = None
+                elif dose.status == "ON_HOLD":
+                    dose.status = "SCHEDULED"
+                    dose.scheduler_name = self.workflow.schedule_daily_reminder(
+                        dose_id=dose.dose_id,
+                        patient_id=pid,
+                        scheduled_time=dose.scheduled_time,
+                        wait_seconds=patient.demo_wait_seconds,
+                    )
+                self.store.save_dose(dose)
+                count += 1
+
+        self._log(
+            pid,
+            "Amazon DynamoDB + EventBridge Scheduler",
+            f"Medicamento aprobado por el cuidador: {med.name}",
+            f"{count} toma(s) activadas tras revisar: " + ("; ".join(reviewed) if reviewed else "datos completados"),
+        )
+        return {"medication": med.to_dict(), "scheduled_doses": count, "dashboard": self.get_dashboard(pid)}
+
     def trigger_dose_call(self, dose_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        held = self.store.get_dose(dose_id)
+        if held and held.status in ("ON_HOLD", "AS_NEEDED"):
+            raise ValueError(
+                f"{held.medication_name} está en pausa o es solo si hay dolor: no tiene llamada automática."
+            )
         wait_seconds = payload.get("wait_seconds")
         result = self.workflow.start_autonomous_call(
             dose_id=dose_id,
@@ -425,11 +894,37 @@ class TomasitaApp:
         if not dose:
             raise ValueError(f"Toma no encontrada: {dose_id}")
 
+        if dose.status == "ON_HOLD":
+            raise ValueError(
+                f"{dose.medication_name} está en revisión por seguridad. No la tome hasta que su familiar la apruebe."
+            )
+
+        allow_outside = bool(payload.get("allow_outside_window", False))
+        client_minutes = payload.get("client_minutes")
+        if (
+            not allow_outside
+            and dose.status == "SCHEDULED"
+            and not dose.as_needed
+            and client_minutes is not None
+        ):
+            m = TIME_PATTERN.fullmatch(dose.scheduled_time or "")
+            if m:
+                sched_min = int(m.group(1)) * 60 + int(m.group(2))
+                # Reject confirming a future dose when > 2 hours remain
+                if sched_min - int(client_minutes) > 120:
+                    human = self._format_human_time(dose.scheduled_time)
+                    raise ValueError(
+                        f"Todavía falta tiempo para esta toma (programada para las {human}). "
+                        "Solo puede confirmarla cuando esté cerca de su horario."
+                    )
+
         method = str(payload.get("method") or "button").strip()
         transcript = (payload.get("transcript") or "").strip() or None
+        confirmed_by = (payload.get("confirmed_by") or "").strip() or "Paciente"
 
         dose.status = "CONFIRMED"
         dose.confirmed_at = utc_now_iso()
+        dose.confirmed_by = confirmed_by
         dose.confirmation_method = method
         dose.confirmation_transcript = transcript
         self.store.save_dose(dose)
@@ -437,12 +932,12 @@ class TomasitaApp:
         self._log(
             dose.patient_id,
             "Amazon Transcribe + DynamoDB" if method == "voice" else "Amazon DynamoDB",
-            f"Toma confirmada ({method})",
+            f"Toma confirmada por {confirmed_by} ({method})",
             f"{dose.medication_name} ({dose.scheduled_time}) confirmada correctamente."
             + (f" Frase: '{transcript}'" if transcript else ""),
         )
 
-        reply_text = f"¡Muy bien! Quedó confirmada tu toma de {dose.medication_name}."
+        reply_text = f"Muy bien. Quedó anotada su toma de {dose.medication_name}."
         voice = self.polly.synthesize(reply_text)
         return {
             "dose": dose.to_dict(),
@@ -450,6 +945,24 @@ class TomasitaApp:
             "voice": voice,
             "dashboard": self.get_dashboard(dose.patient_id),
         }
+
+    def undo_confirm_dose(self, dose_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        dose = self.store.get_dose(dose_id)
+        if not dose:
+            raise ValueError(f"Toma no encontrada: {dose_id}")
+        dose.status = "AS_NEEDED" if dose.as_needed else "SCHEDULED"
+        dose.confirmed_at = None
+        dose.confirmed_by = None
+        dose.confirmation_method = None
+        dose.confirmation_transcript = None
+        self.store.save_dose(dose)
+        self._log(
+            dose.patient_id,
+            "Amazon DynamoDB",
+            "Confirmación deshecha",
+            f"Se revirtió la confirmación de {dose.medication_name} ({dose.scheduled_time}).",
+        )
+        return {"dose": dose.to_dict(), "dashboard": self.get_dashboard(dose.patient_id)}
 
     def request_help(self, dose_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         pid = payload.get("patient_id") or self.settings.default_patient_id
@@ -488,7 +1001,10 @@ class TomasitaApp:
         self.store.save_caregiver_alert(alert)
         self.store.append_telemetry(telemetry)
 
-        reply_text = f"Tranquila, ya avisé a {patient.caregiver_name.split('(')[0].strip()} para que te llame ahora mismo."
+        reply_text = (
+            f"No se preocupe, ya avisé a {patient.caregiver_name.split('(')[0].strip()} "
+            "para que se comunique con usted ahora mismo."
+        )
         voice = self.polly.synthesize(reply_text)
         return {
             "dose": dose.to_dict(),
@@ -554,6 +1070,8 @@ class TomasitaApp:
             sample_id=sample_id or filename,
         )
 
+        ai_res = check_printed_dose(ai_res, ocr_res["text"], expected_med)
+
         expected_name = expected_med.name if expected_med else "Losartán 50 mg"
         verification = PillVerificationResult(
             verification_id=new_id("ver"),
@@ -613,7 +1131,10 @@ class TomasitaApp:
             raise ValueError("El nombre del medicamento es obligatorio.")
 
         active_ingredient = str(payload.get("active_ingredient") or name).strip()
-        dosage = str(payload.get("dosage") or "1 tableta").strip()
+        dosage = str(payload.get("dosage") or "").strip()
+        if not dosage:
+            raise ValueError("Escriba la dosis (por ejemplo: 1 tableta de 50 mg).")
+        as_needed = bool(payload.get("as_needed", False))
         raw_times = payload.get("schedule_times")
         if isinstance(raw_times, str):
             schedule_times = [t.strip() for t in raw_times.split(",") if t.strip()]
@@ -621,17 +1142,32 @@ class TomasitaApp:
             schedule_times = [str(t).strip() for t in raw_times if str(t).strip()]
         else:
             schedule_times = []
-        if not schedule_times:
-            schedule_times = ["09:00"]
 
-        specialty = str(payload.get("specialty") or "Medicina General").strip()
-        doctor_name = str(payload.get("doctor_name") or "Médico Tratante").strip()
-        packaging = str(payload.get("packaging_description") or "Caja original").strip()
+        if as_needed:
+            schedule_times = ["A demanda"]
+        else:
+            if not schedule_times:
+                raise ValueError("Indique al menos una hora de toma de 00:00 a 23:59 (por ejemplo 08:00).")
+            schedule_times = list(dict.fromkeys(normalize_time(t) for t in schedule_times))
+
+        specialty = str(payload.get("specialty") or "").strip()
+        doctor_name = str(payload.get("doctor_name") or "").strip()
+        packaging = str(payload.get("packaging_description") or "").strip()
         instructions_easy = (
             str(payload.get("instructions_easy") or "").strip()
-            or f"Toma {dosage} de {name} a la hora indicada."
+            or (
+                f"Tome {dosage} de {name} solo si tiene molestia o dolor."
+                if as_needed
+                else f"Tome {dosage} de {name} a la hora indicada."
+            )
         )
         take_with_food = bool(payload.get("take_with_food", False))
+
+        missing_fields: list[str] = []
+        if not doctor_name:
+            missing_fields.append("médico")
+        if not packaging:
+            missing_fields.append("empaque o color de caja")
 
         med = Medication(
             medication_id=new_id("med"),
@@ -640,7 +1176,14 @@ class TomasitaApp:
             name=name,
             active_ingredient=active_ingredient,
             dosage=dosage,
-            frequency_label=str(payload.get("frequency_label") or f"{len(schedule_times)} vez/veces al día"),
+            frequency_label=str(
+                payload.get("frequency_label")
+                or (
+                    "Solo si hay dolor (a demanda)"
+                    if as_needed
+                    else ("1 vez al día" if len(schedule_times) == 1 else f"{len(schedule_times)} veces al día")
+                )
+            ),
             schedule_times=schedule_times,
             instructions_easy=instructions_easy,
             take_with_food=take_with_food,
@@ -648,6 +1191,8 @@ class TomasitaApp:
             doctor_name=doctor_name,
             specialty=specialty,
             box_color_hint=packaging,
+            as_needed=as_needed,
+            missing_fields=missing_fields,
         )
         self.store.save_medication(med)
 
@@ -655,12 +1200,6 @@ class TomasitaApp:
         for time_slot in schedule_times:
             dose_id = new_id("dose")
             spoken_prompt = self._build_spoken_prompt(patient.patient_name, time_slot, med)
-            scheduler_name = self.workflow.schedule_daily_reminder(
-                dose_id=dose_id,
-                patient_id=pid,
-                scheduled_time=time_slot,
-                wait_seconds=patient.demo_wait_seconds,
-            )
             dose = DoseEvent(
                 dose_id=dose_id,
                 patient_id=pid,
@@ -671,10 +1210,10 @@ class TomasitaApp:
                 packaging_description=med.packaging_description,
                 instructions_easy=med.instructions_easy,
                 spoken_prompt=spoken_prompt,
+                status="AS_NEEDED" if as_needed else "SCHEDULED",
+                as_needed=as_needed,
                 wait_seconds=patient.demo_wait_seconds,
-                scheduler_name=scheduler_name,
             )
-            self.store.save_dose(dose)
             created_doses.append(dose)
 
         all_meds = self.store.list_medications(pid)
@@ -682,6 +1221,10 @@ class TomasitaApp:
         self.store.replace_interaction_alerts(pid, interactions)
 
         rag_audit = self.clinical_rag.audit_regimen(patient, all_meds, interactions)
+        data_reasons = [] if packaging else ["Falta el color de la caja: confírmelo antes de usar la cámara."]
+        scheduled, held, _ = self._settle_new_medications(
+            patient, [(med, created_doses, data_reasons, True)], rag_audit, interactions
+        )
         self._log(
             pid,
             "Amazon S3 Knowledge Base + Bedrock RAG",
@@ -693,7 +1236,11 @@ class TomasitaApp:
             pid,
             "Amazon DynamoDB + EventBridge Scheduler",
             f"Medicamento agregado manualmente: {med.name}",
-            f"{len(created_doses)} toma(s) programadas ({', '.join(schedule_times)}).",
+            (
+                f"{held} toma(s) en pausa hasta que el cuidador revise ({', '.join(schedule_times)})."
+                if held
+                else f"{scheduled} toma(s) programadas ({', '.join(schedule_times)})."
+            ),
         )
         return {
             "medication": med.to_dict(),
@@ -734,9 +1281,7 @@ class TomasitaApp:
         if not dose:
             raise ValueError(f"Toma no encontrada: {dose_id}")
 
-        new_time = str(payload.get("scheduled_time") or "").strip()
-        if not re.fullmatch(r"\d{2}:\d{2}", new_time):
-            raise ValueError("El horario debe tener formato HH:MM (ej. 09:30).")
+        new_time = normalize_time(str(payload.get("scheduled_time") or ""))
 
         patient = self.store.get_patient(dose.patient_id)
         meds = self.store.list_medications(dose.patient_id)
@@ -745,6 +1290,10 @@ class TomasitaApp:
         dose.scheduled_time = new_time
         if med:
             dose.spoken_prompt = self._build_spoken_prompt(patient.patient_name, new_time, med)
+        if dose.status == "ON_HOLD":
+            # En pausa: guarda la hora nueva, sin programar nada hasta que el cuidador apruebe.
+            self.store.save_dose(dose)
+            return {"dose": dose.to_dict(), "dashboard": self.get_dashboard(dose.patient_id)}
         dose.scheduler_name = self.workflow.update_daily_reminder(
             scheduler_name=dose.scheduler_name,
             dose_id=dose.dose_id,
@@ -903,6 +1452,7 @@ class TomasitaApp:
         if met_dose:
             met_dose.status = "CONFIRMED"
             met_dose.confirmed_at = utc_now_iso()
+            met_dose.confirmed_by = "Doña Rosa (1 toque)"
             met_dose.confirmation_method = "button"
             self.store.save_dose(met_dose)
 
@@ -915,7 +1465,7 @@ class TomasitaApp:
             pid,
             "Tomasita Demo",
             "Escenario demo con historial visual cargado",
-            "Cardiología + Endocrinología, 1 toma confirmada y 2 verificaciones visuales en S3 listas para explorar.",
+            "Cardiología + Endocrinología, 1 toma confirmada y 2 verificaciones visuales en almacenamiento privado.",
         )
         return {"dashboard": self.get_dashboard(pid)}
 
@@ -950,7 +1500,7 @@ class TomasitaApp:
             pid,
             "Amazon S3 Knowledge Base + Bedrock RAG",
             "Consulta clínica fundamentada",
-            f"Pregunta: '{question[:80]}' -> {len(rag_res['sources'])} fuente(s) citadas",
+            f"Consulta clínica respondida con {len(rag_res['sources'])} guía(s) de referencia.",
         )
         spoken_snippet = rag_res["answer"][:640].strip()
         voice = self.polly.synthesize(spoken_snippet)

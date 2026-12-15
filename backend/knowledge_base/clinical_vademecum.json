@@ -373,6 +373,28 @@
       "safer_alternatives_to_discuss": "Solicitar confirmación escrita de dosis al médico tratante antes de administrar dosis que excedan las guías clínicas.",
       "source_citation": "WHO Medication Without Harm (Global Patient Safety Challenge)",
       "passage_text": "Según el reto global OMS 'Medicación sin Daño', las señales de posible error o negligencia en prescripción incluyen: dosis diaria total superior al máximo terapéutico geriátrico o de adulto (ej. Ibuprofeno >1200-2400 mg/día o Diazepam >5 mg/día en ≥65 años), dosis unitaria excesiva, duplicidad de clase terapéutica entre dos médicos, fármacos prohibidos por Criterios de Beers y omisión de gastroprotección al combinar AINE con antiagregantes."
+    },
+    {
+      "doc_id": "KB-GUIDE-003",
+      "type": "clinical_guideline",
+      "drug_key": "guia_dosis_olvidada",
+      "aliases": ["dosis olvidada", "olvide", "olvido", "se me olvido", "salte", "se paso la hora", "tarde", "atrasada"],
+      "display_name": "Guía rápida ante una dosis olvidada",
+      "therapeutic_class": "Orientación de adherencia segura",
+      "purpose_easy_read": "Indica qué hacer si pasó la hora de una pastilla para evitar tomar dosis dobles peligrosas.",
+      "clinical_indications": ["Olvido puntual de una toma programada"],
+      "expected_specialties": ["medicina general", "geriatria"],
+      "max_single_dose_mg": 0,
+      "max_daily_dose_adult_mg": 0,
+      "max_daily_dose_elderly_mg": 0,
+      "typical_dose_range_label": "Nunca duplicar la siguiente dosis",
+      "geriatric_beers_level": "SAFE_STANDARD",
+      "geriatric_beers_note": "Nunca tome dos pastillas juntas para compensar una toma olvidada.",
+      "requires_gastroprotection_with_asa": false,
+      "food_and_safety_guidance": "Si todavía falta bastante para la siguiente toma, tómela en cuanto la recuerde; si ya falta poco, espere a la siguiente toma normal.",
+      "safer_alternatives_to_discuss": "Consulte al médico o farmacéutico si se olvidaron varias tomas seguidas o si presenta mareo o presión elevada.",
+      "source_citation": "Guía Clínica OMS / MedlinePlus Administración Segura",
+      "passage_text": "Ante una dosis olvidada: si falta bastante tiempo para su próxima toma programada, puede tomarla ahora; si ya está cerca la siguiente hora, omita la olvidada y siga su horario normal sin tomar jamás una dosis doble. Consulte al médico de inmediato si olvidó varias tomas, si se trata de un antibiótico, o si nota presión alta, dolor de pecho o mareo."
     }
   ]
 }

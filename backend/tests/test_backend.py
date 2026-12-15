@@ -382,5 +382,159 @@ class TomasitaBackendTests(unittest.TestCase):
         self.assertEqual(dash1["clinical_audit"], dash2["clinical_audit"])
 
 
+    def test_critical_alerts_hold_medication_until_caregiver_approves(self) -> None:
+        for sample in ("cardiologia", "endocrinologia"):
+            self.assertEqual(self.app.handle_request("POST", "/api/prescriptions/analyze", {"sample_id": sample})[0], 200)
+        status, res = self.app.handle_request("POST", "/api/prescriptions/analyze", {"sample_id": "negligencia"})
+        self.assertEqual(status, 200)
+        self.assertIn("Diazepam 10 mg", res["held_medications"])
+
+        held = [d for d in res["dashboard"]["doses"] if d["status"] == "ON_HOLD"]
+        self.assertTrue(held)
+        # Ni llamada ni confirmación mientras esté en pausa
+        self.assertEqual(self.app.handle_request("POST", f"/api/doses/{held[0]['dose_id']}/trigger-call", {})[0], 400)
+        self.assertEqual(self.app.handle_request("POST", f"/api/doses/{held[0]['dose_id']}/confirm", {})[0], 400)
+
+        med_id = held[0]["medication_id"]
+        status, approved = self.app.handle_request("POST", f"/api/medications/{med_id}/approve", {})
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(approved["scheduled_doses"], 1)
+        statuses = {d["status"] for d in approved["dashboard"]["doses"] if d["medication_id"] == med_id}
+        self.assertEqual(statuses, {"SCHEDULED"})
+
+    def test_free_text_reports_unread_items_and_invents_nothing(self) -> None:
+        status, res = self.app.handle_request(
+            "POST",
+            "/api/prescriptions/analyze",
+            {"manual_text": "Rosuvastatina 10 mg en la noche. Omeprazol 20 mg en ayunas"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(res["unrecognized_items"], ["Rosuvastatina 10 mg"])
+        self.assertEqual(res["prescription"]["doctor_name"], "Sin indicar")
+        omeprazol = next(m for m in res["dashboard"]["medications"] if m["name"].startswith("Omeprazol"))
+        self.assertEqual(omeprazol["review_status"], "PENDING_REVIEW")
+        self.assertTrue(omeprazol["packaging_description"].startswith("Sin indicar"))
+
+    def test_manual_medication_rejects_impossible_hours(self) -> None:
+        for bad in ("25:00", "8 de la mañana"):
+            status, res = self.app.handle_request(
+                "POST", "/api/medications", {"name": "Prueba", "dosage": "1 tableta", "schedule_times": bad}
+            )
+            self.assertEqual(status, 400, bad)
+        status, res = self.app.handle_request(
+            "POST", "/api/medications", {"name": "Prueba", "dosage": "1 tableta", "schedule_times": "8:00"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(res["medication"]["schedule_times"], ["08:00"])
+        self.assertEqual(res["medication"]["frequency_label"], "1 vez al día")
+
+    def test_camera_rejects_box_with_another_dose(self) -> None:
+        self.app.handle_request("POST", "/api/prescriptions/analyze", {"sample_id": "negligencia"})
+        dashboard = self.app.get_dashboard()
+        ibu800 = next(d for d in dashboard["doses"] if d["medication_name"].startswith("Ibuprofeno 800"))
+        status, res = self.app.handle_request(
+            "POST", "/api/pills/verify", {"dose_id": ibu800["dose_id"], "sample_id": "caja-ibuprofeno"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(res["verification"]["verdict"], "MISMATCH")
+        self.assertIn("400 mg", res["verification"]["easy_read_message"])
+
+    def test_preview_and_enalapril_omeprazol_duplication_with_duration(self) -> None:
+        self.app.handle_request("POST", "/api/prescriptions/analyze", {"sample_id": "cardiologia"})
+        text = "Enalapril 10 mg cada 12 horas por 30 días. Omeprazol 20 mg en ayunas"
+        st_prev, prev = self.app.handle_request("POST", "/api/prescriptions/preview", {"manual_text": text})
+        self.assertEqual(st_prev, 200)
+        self.assertEqual(prev["unrecognized_segments"], [])
+        self.assertEqual(prev["doctor_name"], "Sin indicar")
+        self.assertEqual(len(prev["medications"]), 2)
+        enalapril_prev = next(m for m in prev["medications"] if m["name"].startswith("Enalapril"))
+        self.assertEqual(enalapril_prev["duration_days"], 30)
+        self.assertTrue(
+            any("Enalapril" in f.get("medication_name", "") or "Duplicidad" in f.get("title", "")
+                for f in prev["projected_audit"]["findings"])
+        )
+
+        st_an, an = self.app.handle_request("POST", "/api/prescriptions/analyze", {"manual_text": text})
+        self.assertEqual(st_an, 200)
+        self.assertEqual(an["unrecognized_items"], [])
+        self.assertIn("Enalapril 10 mg", an["held_medications"])
+        self.assertEqual(
+            an["dashboard"]["summary"]["total_safety_alerts"],
+            an["clinical_audit"]["total_safety_alerts"],
+        )
+
+    def test_as_needed_medication_has_no_automatic_call(self) -> None:
+        st, created = self.app.handle_request(
+            "POST",
+            "/api/medications",
+            {
+                "name": "Paracetamol 500 mg",
+                "dosage": "1 tableta",
+                "as_needed": True,
+                "packaging_description": "Caja blanca",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(created["medication"]["frequency_label"], "Solo si hay dolor (a demanda)")
+        dose = next(d for d in created["dashboard"]["doses"] if d["medication_id"] == created["medication"]["medication_id"])
+        self.assertEqual(dose["status"], "AS_NEEDED")
+
+        st_call, _ = self.app.handle_request("POST", f"/api/doses/{dose['dose_id']}/trigger-call", {})
+        self.assertEqual(st_call, 400)
+
+    def test_confirm_dose_window_and_undo_confirm(self) -> None:
+        self.app.handle_request("POST", "/api/prescriptions/analyze", {"sample_id": "cardiologia"})
+        dash = self.app.get_dashboard()
+        losartan = next(d for d in dash["doses"] if d["medication_name"].startswith("Losartán"))
+
+        # Too early (01:00 AM for an 08:00 AM dose)
+        st_early, _ = self.app.handle_request(
+            "POST", f"/api/doses/{losartan['dose_id']}/confirm", {"client_minutes": 60}
+        )
+        self.assertEqual(st_early, 400)
+
+        # Within window (07:50 AM -> 470 min)
+        st_ok, ok = self.app.handle_request(
+            "POST",
+            f"/api/doses/{losartan['dose_id']}/confirm",
+            {"client_minutes": 470, "confirmed_by": "María (Hija)"},
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(ok["dose"]["status"], "CONFIRMED")
+        self.assertEqual(ok["dose"]["confirmed_by"], "María (Hija)")
+
+        st_undo, undone = self.app.handle_request("POST", f"/api/doses/{losartan['dose_id']}/undo-confirm", {})
+        self.assertEqual(st_undo, 200)
+        self.assertEqual(undone["dose"]["status"], "SCHEDULED")
+        self.assertIsNone(undone["dose"]["confirmed_by"])
+
+    def test_missed_dose_question_returns_concise_guide(self) -> None:
+        self.app.handle_request("POST", "/api/prescriptions/analyze", {"sample_id": "cardiologia"})
+        st, res = self.app.handle_request(
+            "POST",
+            "/api/rag/ask",
+            {"question": "Mi mamá se olvidó la pastilla de la presión en la mañana, ¿se la doy ahora?"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(any(src.get("doc_id") == "KB-GUIDE-003" for src in res["sources"]))
+        self.assertLessEqual(len(res["answer"]), 480)
+        self.assertEqual(len([line for line in res["answer"].splitlines() if line.strip()]), 2)
+        self.assertNotIn("[CRITICAL]", res["answer"])
+        self.assertNotIn("[HIGH]", res["answer"])
+
+    def test_privacy_no_account_id_or_literal_question_exposed(self) -> None:
+        from dataclasses import replace
+
+        custom_settings = replace(self.settings, s3_media_bucket="cuidavoz-data-563859286291")
+        app = TomasitaApp(settings=custom_settings)
+        app.handle_request("POST", "/api/prescriptions/analyze", {"sample_id": "cardiologia"})
+        secret_q = "¿Mi mamá puede tomar pastilla secreta hoy?"
+        app.handle_request("POST", "/api/rag/ask", {"question": secret_q})
+        dash = app.get_dashboard()
+        serialized = json.dumps(dash, ensure_ascii=False)
+        self.assertNotIn("563859286291", serialized)
+        self.assertNotIn("s3://", serialized)
+        self.assertNotIn(secret_q, json.dumps(dash["telemetry"], ensure_ascii=False))
+
 if __name__ == "__main__":
     unittest.main()

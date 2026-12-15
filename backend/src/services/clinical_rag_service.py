@@ -166,7 +166,7 @@ class ClinicalRAGService:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict) and parsed.get("documents"):
                     self._corpus_cache = parsed
-                    self._corpus_source = f"s3://{self.settings.s3_media_bucket}/{self.S3_KB_KEY}"
+                    self._corpus_source = f"Amazon S3 (privado) · {self.S3_KB_KEY}"
                     return self._corpus_cache, self._corpus_source
             except Exception:
                 pass
@@ -272,6 +272,12 @@ class ClinicalRAGService:
                 anorm = normalize_text(alias)
                 if anorm and anorm in q_norm:
                     score += 4.5
+
+            # Boost for missed dose guideline
+            if doc.get("doc_id") == "KB-GUIDE-003" and any(
+                kw in q_norm for kw in ("olvid", "salt", "paso la hora", "atrasad", "tarde", "dejo de tomar")
+            ):
+                score += 6.0
 
             # General safety boost for guideline queries
             if doc.get("type") == "clinical_guideline" and any(
@@ -607,8 +613,8 @@ class ClinicalRAGService:
         if critical_count > 0:
             overall_status = "NEGLIGENCE_RISK_DETECTED"
             overall_summary = (
-                f"Alerta RAG crítica: se detectaron {critical_count} riesgo(s) grave(s) de sobredosis o prescripción "
-                f"inapropiada para paciente de {age} años."
+                f"Alerta crítica: se detectaron {critical_count} riesgo(s) grave(s) de dosis alta o medicamento "
+                f"inapropiado para paciente de {age} años."
             )
         elif high_count > 0 or inter_list:
             overall_status = "REVIEW_RECOMMENDED"
@@ -619,7 +625,7 @@ class ClinicalRAGService:
         elif med_list:
             overall_status = "SAFE"
             overall_summary = (
-                f"Tratamiento validado por RAG para paciente de {age} años: indicaciones claras y dosis dentro de "
+                f"Tratamiento revisado para paciente de {age} años: indicaciones claras y dosis dentro de "
                 "límites clínicos recomendados."
             )
         else:
@@ -633,15 +639,19 @@ class ClinicalRAGService:
             "critical_count": critical_count,
             "high_count": high_count,
             "medium_count": medium_count,
+            "total_safety_alerts": len(findings) + len(inter_list),
             "medication_audits": medication_audits,
             "findings": findings,
             "cited_sources": list(cited_docs_map.values()),
             "rag_metadata": {
-                "corpus_source": corpus_source,
+                "corpus_label": f"Base clínica de referencia ({len(corpus.get('documents', []))} guías)",
+                "storage_mode": (
+                    "Almacenamiento privado cifrado en nube AWS" if self.settings.is_aws else "Base clínica local"
+                ),
                 "documents_indexed": len(corpus.get("documents", [])),
                 "patient_age_evaluated": age,
-                "retrieval_engine": "S3 Híbrido (Titan Embed V2 / BM25)",
-                "generation_engine": f"Amazon Bedrock ({self.settings.bedrock_model_id}) + Reglas Clínicas",
+                "retrieval_engine": "Recuperación clínica híbrida",
+                "generation_engine": "Base clínica fundamentada (Amazon Bedrock + reglas de seguridad)",
                 "standards": corpus.get("standards", []),
             },
             "disclaimer": MEDICAL_DISCLAIMER,
@@ -657,11 +667,12 @@ class ClinicalRAGService:
         global _THROTTLE_UNTIL_MONO
         clean_q = (question or "").strip()
         if not clean_q:
-            raise ValueError("Escribe una pregunta clínica para consultar la base de conocimiento.")
+            raise ValueError("Escriba una pregunta clínica para consultar la base de conocimiento.")
 
         med_names = " ".join(m.name for m in medications)
         retrieved, retrieval_engine = self.retrieve(f"{clean_q} {med_names}", top_k=4)
-        _, corpus_source = self.load_corpus()
+        _, _corpus_source = self.load_corpus()
+        corpus_label = audit.get("rag_metadata", {}).get("corpus_label", "Base clínica de referencia")
 
         # 1. Try Amazon Bedrock Converse grounded synthesis when available
         if self.settings.is_aws and time.monotonic() >= _THROTTLE_UNTIL_MONO:
@@ -689,22 +700,19 @@ class ClinicalRAGService:
                     for m in audit.get("medication_audits", [])
                 ]
                 prompt = (
-                    "Eres el Guardián Clínico RAG de Tomasita en español claro (Lectura Fácil).\n"
+                    "Eres el asistente clínico de Tomasita en español claro (trato de usted, máximo 4 líneas si es pregunta puntual).\n"
                     f"Edad del paciente: {audit['rag_metadata']['patient_age_evaluated']} años.\n"
-                    f"Estado del plan actual: {json.dumps(active_plan, ensure_ascii=False)}\n"
-                    f"Hallazgos de auditoría: {json.dumps(audit.get('findings', []), ensure_ascii=False)}\n\n"
-                    f"Documentos recuperados de la Base de Conocimiento S3:\n{context_blocks}\n\n"
-                    f"Pregunta del cuidador/paciente: {clean_q}\n\n"
-                    "Instrucciones estrictas:\n"
-                    "- Responde SOLO con base en los documentos recuperados y el plan del paciente.\n"
-                    "- Explica claramente para qué sirve cada tratamiento mencionado y si hay riesgo de sobredosis/negligencia.\n"
-                    "- Cita entre corchetes los IDs usados (ej. [KB-CARD-001]).\n"
-                    "- Incluye al final un recordatorio breve de consultar al médico sin suspender medicinas por cuenta propia."
+                    f"Plan actual: {json.dumps(active_plan, ensure_ascii=False)}\n"
+                    f"Hallazgos: {json.dumps(audit.get('findings', []), ensure_ascii=False)}\n\n"
+                    f"Documentos recuperados:\n{context_blocks}\n\n"
+                    f"Pregunta: {clean_q}\n\n"
+                    "Responde de forma directa, breve y práctica a la pregunta exacta citando [KB-...]. "
+                    "Si preguntan por dosis olvidada, explica qué hacer ahora y cuándo llamar al médico sin duplicar dosis."
                 )
                 resp = client.converse(
                     modelId=self.settings.bedrock_model_id,
                     messages=[{"role": "user", "content": [{"text": prompt}]}],
-                    inferenceConfig={"maxTokens": 550, "temperature": 0.1},
+                    inferenceConfig={"maxTokens": 450, "temperature": 0.1},
                 )
                 answer_text = resp["output"]["message"]["content"][0]["text"].strip()
                 if answer_text:
@@ -712,22 +720,19 @@ class ClinicalRAGService:
                         "question": clean_q,
                         "answer": answer_text,
                         "sources": retrieved,
-                        "rag_engine": f"{retrieval_engine} + Amazon Bedrock ({self.settings.bedrock_model_id})",
-                        "corpus_source": corpus_source,
+                        "rag_engine": f"Amazon Bedrock ({self.settings.bedrock_model_id})",
+                        "corpus_source": corpus_label,
                         "disclaimer": MEDICAL_DISCLAIMER,
                     }
             except Exception as exc:
                 if _is_throttling_error(exc):
                     _THROTTLE_UNTIL_MONO = time.monotonic() + 60.0
 
-        # 2. Grounded deterministic synthesis using retrieved S3 passages + regimen audit
+        # 2. Grounded deterministic synthesis tailored directly to the user's question
         q_norm = normalize_text(clean_q)
         med_audits = audit.get("medication_audits", [])
         findings = audit.get("findings", [])
 
-        sections: list[str] = []
-
-        # Match specific medication mentioned in the question
         mentioned_audits = [
             m
             for m in med_audits
@@ -738,12 +743,37 @@ class ClinicalRAGService:
             )
         ]
 
+        # Match blood pressure meds if user mentions "presion" or "hipertension"
+        if not mentioned_audits and ("presion" in q_norm or "hipertension" in q_norm):
+            mentioned_audits = [
+                m
+                for m in med_audits
+                if any(k in normalize_text(m["therapeutic_class"]) for k in ("antihipertensivo", "presion"))
+            ]
+
+        is_missed_dose = any(
+            k in q_norm for k in ("olvid", "salt", "paso la hora", "se la doy", "tarde", "atrasad", "no tomo")
+        )
         asks_purpose = any(k in q_norm for k in ("sirve", "para que", "tratamiento", "funcion", "hace", "que es"))
         asks_risk = any(
-            k in q_norm for k in ("negligenc", "sobredos", "riesgo", "peligr", "segur", "beers", "error", "dosis", "mal")
+            k in q_norm
+            for k in ("negligenc", "sobredos", "riesgo", "peligr", "segur", "beers", "error", "dosis", "mal", "cruce")
         )
 
-        if mentioned_audits:
+        sections: list[str] = []
+
+        # Direct 2-line answer for missed dose questions (P1-8)
+        if is_missed_dose:
+            med_label = ", ".join(m["medication_name"] for m in mentioned_audits) if mentioned_audits else "la pastilla programada"
+            sections.append(
+                f"Qué hacer ahora con {med_label}: si aún falta bastante tiempo para su siguiente toma, puede tomarla ahora; "
+                "si la próxima toma ya está cerca, omita la olvidada y continúe su horario normal. Nunca tome una dosis doble [KB-GUIDE-003]."
+            )
+            sections.append(
+                "Cuándo consultar al médico: llame a su médico o farmacéutico si se olvidaron varias tomas seguidas, "
+                "si se trata de un antibiótico o si la persona presenta mareo, malestar o presión alta [KB-GUIDE-003]."
+            )
+        elif mentioned_audits:
             for item in mentioned_audits:
                 cite = f"[{item['citation_id']}]"
                 line = (
@@ -753,48 +783,56 @@ class ClinicalRAGService:
                 if item.get("food_and_safety_guidance"):
                     line += f" Indicación práctica: {item['food_and_safety_guidance']}"
                 sections.append(line)
-        elif asks_purpose or not asks_risk:
+        elif asks_purpose and not asks_risk:
             if med_audits:
-                sections.append("Propósito de cada medicamento activo en el plan:")
+                sections.append("Para qué sirve cada medicina activa:")
                 for item in med_audits:
                     sections.append(
-                        f"• {item['medication_name']}: {item['purpose_easy_read']} "
-                        f"[{item['citation_id']} — {item['source_citation']}]"
+                        f"• {item['medication_name']}: {item['purpose_easy_read']} [{item['citation_id']}]"
                     )
-
-        if asks_risk or findings or not mentioned_audits:
+        elif asks_risk:
             if findings:
                 sections.append(
-                    f"Auditoría de seguridad y prevención de negligencias ({audit['rag_metadata']['patient_age_evaluated']} años):"
+                    f"Revisión de seguridad clínica ({audit['rag_metadata']['patient_age_evaluated']} años):"
                 )
                 for f in findings[:4]:
+                    sev_label = (
+                        "Riesgo crítico"
+                        if f["severity"] == "CRITICAL"
+                        else ("Precaución importante" if f["severity"] == "HIGH" else "A confirmar")
+                    )
                     sections.append(
-                        f"• [{f['severity']}] {f['title']}: {f['explanation']} "
+                        f"• {sev_label} — {f['title']}: {f['explanation']} "
                         f"Qué hacer: {f['recommended_action']} [{f['citation_id']}]"
                     )
             elif med_audits:
                 sections.append(
-                    f"Validación de seguridad: las dosis estimadas de tu plan actual ({len(med_audits)} medicamento(s)) "
+                    f"Las dosis estimadas de su plan actual ({len(med_audits)} medicamento(s)) "
                     "se encuentran dentro de los límites clínicos habituales para adulto mayor [KB-GUIDE-002]."
                 )
+        else:
+            if med_audits:
+                for item in med_audits:
+                    sections.append(
+                        f"• {item['medication_name']}: {item['purpose_easy_read']} [{item['citation_id']}]"
+                    )
+            if findings:
+                sections.append(
+                    "Alertas activas: " + "; ".join(f"{f['title']} [{f['citation_id']}]" for f in findings[:3])
+                )
 
-        if retrieved and not sections:
+        if not sections:
             for chunk in retrieved[:2]:
                 sections.append(f"• {chunk['display_name']} [{chunk['doc_id']}]: {chunk['excerpt']}")
 
-        if not sections:
-            sections.append(
-                "Aún no hay medicamentos registrados en el plan, pero nuestra base clínica cubre antihipertensivos, "
-                "antidiabéticos, analgésicos, gastroprotectores y Criterios geriátricos de Beers 2023 [KB-GUIDE-001]."
-            )
-
-        sections.append(MEDICAL_DISCLAIMER)
+        if not is_missed_dose:
+            sections.append(MEDICAL_DISCLAIMER)
 
         return {
             "question": clean_q,
             "answer": "\n\n".join(sections),
             "sources": retrieved,
-            "rag_engine": f"{retrieval_engine} + Síntesis Clínica Fundamentada",
-            "corpus_source": corpus_source,
+            "rag_engine": "Guía clínica de respaldo (base de conocimiento verificada)",
+            "corpus_source": corpus_label,
             "disclaimer": MEDICAL_DISCLAIMER,
         }

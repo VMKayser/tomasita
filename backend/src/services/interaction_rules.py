@@ -60,11 +60,13 @@ def detect_interactions(patient_id: str, medications: Iterable[Medication]) -> l
             pair_classes = {info_a["class"], info_b["class"]}
             names_sorted = tuple(sorted([normalize_text(med_a.name), normalize_text(med_b.name)]))
 
-            # 1. Exact active ingredient duplication across doctors
+            # 1. Exact active ingredient or ARA-II/IECA therapeutic duplication across doctors
             if info_a["canonical"] and info_a["canonical"] == info_b["canonical"]:
                 key = ("DUPLICATE", names_sorted[0], names_sorted[1])
                 if key not in seen_pairs:
                     seen_pairs.add(key)
+                    doc_a_label = med_a.doctor_name or "Receta 1"
+                    doc_b_label = med_b.doctor_name or "Receta 2"
                     alerts.append(
                         InteractionAlert(
                             alert_id=new_id("int"),
@@ -73,15 +75,41 @@ def detect_interactions(patient_id: str, medications: Iterable[Medication]) -> l
                             title=f"Posible medicamento duplicado: {med_a.active_ingredient}",
                             medication_a=med_a.name,
                             medication_b=med_b.name,
-                            specialty_a=med_a.specialty,
-                            specialty_b=med_b.specialty,
+                            specialty_a=med_a.specialty or "Sin especialidad",
+                            specialty_b=med_b.specialty or "Sin especialidad",
                             easy_explanation=(
-                                f"{med_a.doctor_name} ({med_a.specialty}) y {med_b.doctor_name} "
-                                f"({med_b.specialty}) recetaron el mismo principio activo "
+                                f"{doc_a_label} y {doc_b_label} indicaron el mismo principio activo "
                                 f"({med_a.active_ingredient}). Tomar ambos puede duplicar la dosis."
                             ),
                             recommended_action=(
                                 "Pregunte a su médico de cabecera cuál de las dos recetas debe continuar."
+                            ),
+                            disclaimer=MEDICAL_DISCLAIMER,
+                        )
+                    )
+                continue
+
+            # 1b. Two different blood pressure drugs from ARA-II / IECA (e.g. Losartan + Enalapril)
+            if info_a["class"] == "ARA2_IECA" and info_b["class"] == "ARA2_IECA":
+                key = ("ARA2_IECA_DUP", names_sorted[0], names_sorted[1])
+                if key not in seen_pairs:
+                    seen_pairs.add(key)
+                    alerts.append(
+                        InteractionAlert(
+                            alert_id=new_id("int"),
+                            patient_id=patient_id,
+                            severity="HIGH",
+                            title=f"Duplicidad para la presión arterial: {med_a.name} y {med_b.name}",
+                            medication_a=med_a.name,
+                            medication_b=med_b.name,
+                            specialty_a=med_a.specialty or "Sin especialidad",
+                            specialty_b=med_b.specialty or "Sin especialidad",
+                            easy_explanation=(
+                                f"{med_a.name} y {med_b.name} actúan sobre el mismo sistema de presión arterial. "
+                                "Combinarlos en adultos mayores aumenta el riesgo de mareos por presión muy baja y daño en los riñones."
+                            ),
+                            recommended_action=(
+                                "No los combine hasta confirmar con su médico cuál debe quedarse activo."
                             ),
                             disclaimer=MEDICAL_DISCLAIMER,
                         )

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BellRing,
@@ -8,10 +8,12 @@ import {
   Languages,
   Mic,
   PhoneCall,
+  RotateCcw,
   Sparkles,
   Volume2,
 } from 'lucide-react';
 import type { DashboardData, DoseEvent, PatientLanguage, TranslateDoseResponse } from '../types';
+import { formatDateTime, formatHumanTime, getTimeGreeting } from '../utils/formatters';
 import { getBoxSwatchClass } from '../utils/pillColors';
 import {
   isAudioRecordingSupported,
@@ -33,17 +35,10 @@ interface PatientViewProps {
   ) => Promise<{ intent: string; reply_text: string; transcript: string }>;
   onTranslateDose: (doseId: string, language: PatientLanguage) => Promise<TranslateDoseResponse>;
   onConfirmDose: (doseId: string) => Promise<void>;
+  onUndoConfirmDose: (doseId: string) => Promise<void>;
   onRequestHelp: (doseId: string) => Promise<void>;
-  onTriggerDemoCall: (doseId: string) => Promise<void>;
   onLoadScenario: () => Promise<void>;
   busy: boolean;
-}
-
-function getTimeGreeting(date: Date): string {
-  const hour = date.getHours();
-  if (hour < 12) return 'Buenos días';
-  if (hour < 19) return 'Buenas tardes';
-  return 'Buenas noches';
 }
 
 export const PatientView: React.FC<PatientViewProps> = ({
@@ -54,8 +49,8 @@ export const PatientView: React.FC<PatientViewProps> = ({
   onVoiceAudio,
   onTranslateDose,
   onConfirmDose,
+  onUndoConfirmDose,
   onRequestHelp,
-  onTriggerDemoCall,
   onLoadScenario,
   busy,
 }) => {
@@ -85,36 +80,61 @@ export const PatientView: React.FC<PatientViewProps> = ({
   const patientFirstName = dashboard.patient.patient_name.split('(')[0].trim();
   const caregiverFirstName = dashboard.patient.caregiver_name.split('(')[0].trim();
 
+  const auditMap = useMemo(
+    () =>
+      new Map(
+        (dashboard.clinical_audit?.medication_audits || []).map((item) => [item.medication_id, item]),
+      ),
+    [dashboard.clinical_audit],
+  );
+
+  // Lista ordenada: próxima toma segura y pendiente arriba, luego las demás y por último las retenidas
+  const sortedDoses = useMemo(() => {
+    const priority = (d: DoseEvent) => {
+      if (d.status === 'RINGING') return 0;
+      if (d.status === 'SCHEDULED') return 1;
+      if (d.status === 'AS_NEEDED') return 2;
+      if (d.status === 'CONFIRMED') return 3;
+      if (d.status === 'ON_HOLD') return 4;
+      return 5;
+    };
+    return [...dashboard.doses].sort((a, b) => {
+      const pa = priority(a);
+      const pb = priority(b);
+      if (pa !== pb) return pa - pb;
+      return (a.scheduled_time || '').localeCompare(b.scheduled_time || '');
+    });
+  }, [dashboard.doses]);
+
   const activeDose =
-    dashboard.doses.find((d) => d.dose_id === selectedDoseId) || dashboard.next_dose;
+    sortedDoses.find((d) => d.dose_id === selectedDoseId) ||
+    dashboard.next_dose ||
+    sortedDoses[0] ||
+    null;
 
   useEffect(() => {
-    if (!activeDose && dashboard.next_dose) {
-      setSelectedDoseId(dashboard.next_dose.dose_id);
+    if (!activeDose && sortedDoses[0]) {
+      setSelectedDoseId(sortedDoses[0].dose_id);
     }
-  }, [activeDose, dashboard.next_dose]);
+  }, [activeDose, sortedDoses]);
 
-  const activeDoseAudit = activeDose
-    ? dashboard.clinical_audit?.medication_audits.find(
-        (item) => item.medication_id === activeDose.medication_id,
-      )
-    : undefined;
+  const activeDoseAudit = activeDose ? auditMap.get(activeDose.medication_id) : undefined;
+  const isOnHold = activeDose?.status === 'ON_HOLD';
+  const needsCaregiver = isOnHold || activeDoseAudit?.validation_status === 'NEGLIGENCE_ALERT';
 
   useEffect(() => {
     setTranslated(null);
   }, [activeDose?.dose_id]);
 
-  const formattedTime = now.toLocaleTimeString('es-MX', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  const currentClockText = formatHumanTime(
+    `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`,
+  );
 
   const handleUnlockAudio = () => {
     unlockBrowserAudio();
     setAudioUnlocked(true);
     void onSpeakText(
-      `${getTimeGreeting(now)}, ${patientFirstName}. El sonido ya está activado. Cuando sea hora de tu medicina te llamaré por aquí.`,
+      `${getTimeGreeting(now)}, ${patientFirstName}. El sonido ya está activado. Cuando sea hora de su medicina le avisaremos por aquí.`,
       selectedLang,
     );
   };
@@ -132,19 +152,17 @@ export const PatientView: React.FC<PatientViewProps> = ({
   };
 
   const handleVoiceConfirmOptional = () => {
-    if (!activeDose) return;
+    if (!activeDose || needsCaregiver) return;
     if (!isSpeechRecognitionSupported()) {
-      setVoiceMessage(
-        'Tu navegador no tiene dictado de voz; usa el botón verde "Sí, ya tomé esta pastilla" o graba una nota de voz.',
-      );
+      setVoiceMessage('Su navegador no tiene dictado de voz; toque el botón verde "Sí, ya tomé esta pastilla".');
       return;
     }
     setListening(true);
-    setVoiceMessage('Escuchando (opcional)... Di "sí, ya la tomé" o "ayuda".');
+    setVoiceMessage('Escuchando (opcional)... Diga "sí, ya la tomé" o "ayuda".');
     listenForSpanishConfirmation(
       async (transcript) => {
         const res = await onVoiceTranscript(activeDose.dose_id, transcript);
-        setVoiceMessage(`Dijiste: "${transcript}" — ${res.reply_text}`);
+        setVoiceMessage(`Usted dijo: "${transcript}" — ${res.reply_text}`);
       },
       (err) => {
         setVoiceMessage(err);
@@ -156,13 +174,13 @@ export const PatientView: React.FC<PatientViewProps> = ({
   };
 
   const handleRecordAudioClip = async () => {
-    if (!activeDose) return;
+    if (!activeDose || needsCaregiver) return;
     if (recordingAudio && stopAudioRecRef.current) {
       stopAudioRecRef.current();
       return;
     }
     setRecordingAudio(true);
-    setVoiceMessage('Grabando tu voz por 4 segundos para Amazon Transcribe...');
+    setVoiceMessage('Grabando su voz durante 4 segundos...');
     const rec = startAudioClipRecording(4500);
     stopAudioRecRef.current = rec.stop;
     try {
@@ -170,7 +188,7 @@ export const PatientView: React.FC<PatientViewProps> = ({
       const res = await onVoiceAudio(activeDose.dose_id, clip.audio_base64, clip.media_format);
       setVoiceMessage(`${res.transcript ? `${res.transcript} — ` : ''}${res.reply_text}`);
     } catch (err) {
-      setVoiceMessage(err instanceof Error ? err.message : 'No se pudo grabar audio.');
+      setVoiceMessage(err instanceof Error ? err.message : 'No se pudo grabar la nota de voz.');
     } finally {
       setRecordingAudio(false);
       stopAudioRecRef.current = null;
@@ -192,13 +210,28 @@ export const PatientView: React.FC<PatientViewProps> = ({
       ? translated.translated_packaging
       : activeDose?.packaging_description || '';
 
-  const nextPendingDose = dashboard.doses.find(
-    (d) => d.status === 'SCHEDULED' || d.status === 'RINGING',
-  );
+  const nextPendingDose = sortedDoses.find((d) => d.status === 'SCHEDULED' || d.status === 'RINGING');
 
   return (
     <div className="patient-shell">
-      {/* Warm Human Greeting & Clock */}
+      {/* Barra fija superior de ayuda: siempre visible sin desplazarse */}
+      <div className="patient-sos-bar" role="region" aria-label="Ayuda rápida">
+        <div className="row-wrap" style={{ gap: '0.5rem' }}>
+          <AlertTriangle size={22} aria-hidden="true" style={{ flexShrink: 0 }} />
+          <strong>¿Se siente mal o tiene dudas?</strong>
+        </div>
+        <button
+          type="button"
+          className="btn btn-danger"
+          disabled={busy}
+          onClick={() => void onRequestHelp(activeDose?.dose_id || 'general')}
+        >
+          <PhoneCall size={19} aria-hidden="true" style={{ flexShrink: 0 }} />
+          <span>Necesito ayuda — avisar a {caregiverFirstName}</span>
+        </button>
+      </div>
+
+      {/* Saludo cordial acorde a la hora del reloj */}
       <section className="patient-greeting-bar" aria-label="Bienvenida del paciente">
         <div>
           <h1 id="main-content" tabIndex={-1} className="page-h1">
@@ -206,16 +239,16 @@ export const PatientView: React.FC<PatientViewProps> = ({
           </h1>
           <p
             className="field-hint"
-            style={{ margin: '0.35rem 0 0', fontSize: '1.05rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}
+            style={{ margin: '0.35rem 0 0', display: 'flex', alignItems: 'center', gap: '0.45rem' }}
           >
             <HeartHandshake size={18} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span>{caregiverFirstName} está al pendiente de tus tomas hoy</span>
+            <span>{caregiverFirstName} está al pendiente de sus tomas de hoy</span>
           </p>
         </div>
 
         <div className="stack-sm" style={{ alignItems: 'flex-end' }}>
-          <span className="patient-clock" aria-label={`Hora actual ${formattedTime}`}>
-            {formattedTime} hrs
+          <span className="patient-clock" aria-label={`Hora actual ${currentClockText}`}>
+            {currentClockText}
           </span>
           <button
             type="button"
@@ -223,71 +256,57 @@ export const PatientView: React.FC<PatientViewProps> = ({
             onClick={handleUnlockAudio}
           >
             <BellRing size={19} aria-hidden="true" />
-            <span>{audioUnlocked ? 'Sonido activado' : 'Activar sonido y timbre'}</span>
+            <span>{audioUnlocked ? 'Sonido activado' : 'Activar sonido'}</span>
           </button>
         </div>
       </section>
 
       {!activeDose ? (
         <section className="patient-hero-card stack-md">
-          <h2 style={{ margin: 0 }}>Todavía no tienes medicinas anotadas hoy</h2>
+          <h2 style={{ margin: 0 }}>Todavía no tiene medicinas anotadas hoy</h2>
           <p className="patient-easy-text">
-            Pide a tu familiar que suba tus recetas, o toca este botón para ver un ejemplo listo.
+            Pida a su familiar que cargue sus recetas en el panel del cuidador, o cargue un ejemplo aquí.
           </p>
-          <button type="button" className="btn btn-primary btn-giant" onClick={() => void onLoadScenario()} disabled={busy}>
+          <button
+            type="button"
+            className="btn btn-primary btn-giant"
+            onClick={() => void onLoadScenario()}
+            disabled={busy}
+          >
             <Sparkles size={24} aria-hidden="true" />
-            <span>Cargar medicinas de demostración</span>
+            <span>Cargar ejemplo de medicinas</span>
           </button>
         </section>
       ) : (
         <>
-          {/* Quick Selector of Today's Doses */}
-          {dashboard.doses.length > 1 && (
-            <div className="dose-pill-bar" role="group" aria-label="Elegir medicina de hoy">
-              {dashboard.doses.map((d) => {
-                const isSelected = d.dose_id === activeDose.dose_id;
-                return (
-                  <button
-                    key={d.dose_id}
-                    type="button"
-                    className={`btn btn-compact ${
-                      isSelected ? 'btn-primary' : d.status === 'CONFIRMED' ? 'btn-success' : ''
-                    }`}
-                    aria-pressed={isSelected}
-                    onClick={() => setSelectedDoseId(d.dose_id)}
-                  >
-                    <span>{d.scheduled_time}</span>
-                    <span>· {d.medication_name.split(' ')[0]}</span>
-                    {d.status === 'CONFIRMED' && <CheckCircle2 size={14} aria-hidden="true" />}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {/* Hero Medication Card */}
+          {/* Tarjeta principal de la toma seleccionada */}
           <section className="patient-hero-card stack-md" aria-labelledby="next-dose-heading">
             <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-              <span className="badge" style={{ fontSize: '1.05rem', padding: '0.4rem 0.9rem' }}>
-                Tu medicina de las {activeDose.scheduled_time} hrs
+              <span className="badge">
+                {activeDose.as_needed
+                  ? 'Solo si hay dolor'
+                  : `Su medicina de las ${formatHumanTime(activeDose.scheduled_time)}`}
               </span>
               <span
                 className={`badge ${
                   activeDose.status === 'CONFIRMED'
                     ? 'badge-ok'
-                    : activeDose.status === 'ESCALATED' || activeDose.status === 'HELP_REQUESTED'
+                    : isOnHold || activeDose.status === 'ESCALATED' || activeDose.status === 'HELP_REQUESTED'
                       ? 'badge-danger'
                       : 'badge-warn'
                 }`}
-                style={{ fontSize: '1rem', padding: '0.4rem 0.9rem' }}
               >
                 {activeDose.status === 'CONFIRMED'
-                  ? '✔ Ya la tomaste hoy'
-                  : activeDose.status === 'RINGING'
-                    ? '📞 Te estoy llamando ahora'
-                    : activeDose.status === 'ESCALATED'
-                      ? '⚠ Avisamos a tu familia'
-                      : 'Pendiente por tomar'}
+                  ? '✔ Ya la tomó hoy'
+                  : activeDose.status === 'ON_HOLD'
+                    ? '⏸ En pausa: consulte a su familiar'
+                    : activeDose.status === 'RINGING'
+                      ? '📞 Llamada en curso'
+                      : activeDose.status === 'ESCALATED' || activeDose.status === 'HELP_REQUESTED'
+                        ? '⚠ Avisamos a su familiar'
+                        : activeDose.status === 'AS_NEEDED'
+                          ? 'Solo si siente dolor'
+                          : 'Pendiente por tomar'}
               </span>
             </div>
 
@@ -296,10 +315,7 @@ export const PatientView: React.FC<PatientViewProps> = ({
             </h2>
 
             <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-              <span
-                className={`pill-box-emblem ${getBoxSwatchClass(activeDose.packaging_description)}`}
-                style={{ fontSize: '1.05rem', padding: '0.45rem 0.9rem' }}
-              >
+              <span className={`pill-box-emblem ${getBoxSwatchClass(activeDose.packaging_description)}`}>
                 <span className="pill-dot" aria-hidden="true" />
                 <span>
                   {activeDose.dosage} · {activePackaging}
@@ -307,22 +323,26 @@ export const PatientView: React.FC<PatientViewProps> = ({
               </span>
 
               <div className="row-wrap" style={{ gap: '0.45rem' }}>
-                <label htmlFor="patient-lang-select" className="field-label" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                <label
+                  htmlFor="patient-lang-select"
+                  className="field-label"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                >
                   <Languages size={18} aria-hidden="true" />
                   <span>Idioma:</span>
                 </label>
                 <select
                   id="patient-lang-select"
                   className="field-input"
-                  style={{ width: 'auto', minBlockSize: '2.5rem' }}
+                  style={{ width: 'auto' }}
                   value={selectedLang}
                   disabled={busy}
                   onChange={(e) => void handleLanguageChange(e.target.value as PatientLanguage)}
                 >
                   <option value="es">Español</option>
-                  <option value="en">English (Translate)</option>
-                  <option value="pt">Português (Translate)</option>
-                  <option value="fr">Français (Translate)</option>
+                  <option value="en">English</option>
+                  <option value="pt">Português</option>
+                  <option value="fr">Français</option>
                 </select>
               </div>
             </div>
@@ -332,7 +352,7 @@ export const PatientView: React.FC<PatientViewProps> = ({
             {activeDoseAudit && (
               <div className="rag-purpose-box stack-sm">
                 <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-                  <strong>¿Para qué te sirve esta medicina?</strong>
+                  <strong>¿Para qué sirve esta medicina?</strong>
                   <button
                     type="button"
                     className="btn btn-compact"
@@ -348,147 +368,155 @@ export const PatientView: React.FC<PatientViewProps> = ({
                     <span>Escuchar para qué sirve</span>
                   </button>
                 </div>
-                <p className="easy-read-copy" style={{ margin: 0, fontSize: '1.1rem' }}>
+                <p className="easy-read-copy" style={{ margin: 0 }}>
                   {activeDoseAudit.purpose_easy_read}
                 </p>
-                {activeDoseAudit.validation_status === 'NEGLIGENCE_ALERT' && (
-                  <div className="banner banner-danger" role="alert" style={{ padding: '0.8rem 1rem' }}>
-                    <AlertTriangle size={20} aria-hidden="true" style={{ flexShrink: 0 }} />
-                    <p style={{ margin: 0, fontWeight: 700 }}>
-                      Antes de tomar esta pastilla, llama a {caregiverFirstName} o a tu médico: la revisión de
-                      seguridad detectó una dosis muy alta para tu edad.
-                    </p>
-                  </div>
-                )}
               </div>
             )}
 
             <button
               type="button"
               className="btn btn-primary"
-              style={{ minBlockSize: '3.75rem', fontSize: '1.12rem' }}
+              style={{ minBlockSize: '3.5rem' }}
               onClick={() => void onSpeakText(activeSpokenPrompt, selectedLang)}
               disabled={busy}
             >
-              <Volume2 size={24} aria-hidden="true" />
+              <Volume2 size={22} aria-hidden="true" />
               <span>Escuchar indicaciones en voz alta</span>
             </button>
           </section>
 
           {voiceMessage && (
             <div className="banner banner-ok" role="status">
-              <span style={{ fontSize: '1.1rem' }}>{voiceMessage}</span>
+              <span>{voiceMessage}</span>
             </div>
           )}
 
-          {/* Direct 1-Tap Tactile Action (NO forced speech required) + Optional Voice & Camera */}
+          {/* Regla P0-2: si hay alerta grave o pausa, el único botón principal es Llamar a mi familiar */}
           <section className="stack-md" aria-label="Acciones principales">
-            {activeDose.status === 'CONFIRMED' ? (
+            {needsCaregiver && activeDose.status !== 'CONFIRMED' ? (
+              <>
+                <div className="banner banner-danger" role="alert">
+                  <AlertTriangle size={26} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <p style={{ margin: 0, fontWeight: 700 }}>
+                    No tome esta pastilla todavía. {caregiverFirstName} o su médico deben revisarla antes por su
+                    seguridad.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-patient-action"
+                  onClick={() => void onRequestHelp(activeDose.dose_id)}
+                  disabled={busy}
+                >
+                  <PhoneCall size={30} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>
+                    <span className="btn-patient-action-title">Llamar a mi familiar ({caregiverFirstName})</span>
+                    <span className="btn-patient-action-sub">Le avisamos ahora mismo antes de tomar esta pastilla</span>
+                  </span>
+                </button>
+              </>
+            ) : activeDose.status === 'CONFIRMED' ? (
               <div className="banner banner-ok" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.7rem' }}>
-                  <CheckCircle2 size={28} aria-hidden="true" />
+                  <CheckCircle2 size={28} aria-hidden="true" style={{ flexShrink: 0 }} />
                   <div>
-                    <strong style={{ fontSize: '1.15rem' }}>¡Ya confirmaste esta toma!</strong>
-                    <p style={{ margin: 0 }}>
-                      {activeDose.medication_name} ({activeDose.scheduled_time} hrs) quedó anotada.
+                    <strong>¡Ya quedó anotada esta toma!</strong>
+                    <p style={{ margin: '0.2rem 0 0' }}>
+                      Confirmada {activeDose.confirmed_by ? `por ${activeDose.confirmed_by}` : ''}
+                      {activeDose.confirmed_at ? ` · ${formatDateTime(activeDose.confirmed_at)}` : ''}
                     </p>
                   </div>
                 </div>
-                {nextPendingDose && nextPendingDose.dose_id !== activeDose.dose_id && (
+                <div className="row-wrap">
                   <button
                     type="button"
-                    className="btn btn-primary"
-                    onClick={() => setSelectedDoseId(nextPendingDose.dose_id)}
+                    className="btn btn-compact"
+                    disabled={busy}
+                    onClick={() => void onUndoConfirmDose(activeDose.dose_id)}
                   >
-                    Ir a próxima medicina ({nextPendingDose.scheduled_time})
+                    <RotateCcw size={16} aria-hidden="true" />
+                    <span>Deshacer</span>
                   </button>
-                )}
+                  {nextPendingDose && nextPendingDose.dose_id !== activeDose.dose_id && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-compact"
+                      onClick={() => setSelectedDoseId(nextPendingDose.dose_id)}
+                    >
+                      Ver siguiente medicina
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
-              <button
-                type="button"
-                className="btn btn-success btn-patient-action"
-                onClick={() => void onConfirmDose(activeDose.dose_id)}
-                disabled={busy}
-              >
-                <CheckCircle2 size={32} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>
-                  <span className="btn-patient-action-title">Sí, ya tomé esta pastilla</span>
-                  <span className="btn-patient-action-sub">
-                    Confirma con un solo toque (sin necesidad de hablar)
+              <>
+                <button
+                  type="button"
+                  className="btn btn-success btn-patient-action"
+                  onClick={() => void onConfirmDose(activeDose.dose_id)}
+                  disabled={busy}
+                >
+                  <CheckCircle2 size={32} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>
+                    <span className="btn-patient-action-title">
+                      {activeDose.as_needed ? 'Anotar toma por dolor' : 'Sí, ya tomé esta pastilla'}
+                    </span>
+                    <span className="btn-patient-action-sub">Confirme con un solo toque</span>
                   </span>
-                </span>
-              </button>
+                </button>
+
+                <div className="patient-action-grid">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-patient-action"
+                    onClick={() => onOpenVerifier(activeDose)}
+                    disabled={busy}
+                  >
+                    <Camera size={28} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>
+                      <span className="btn-patient-action-title">Revisar caja con cámara</span>
+                      <span className="btn-patient-action-sub">Comprueba que sea la caja y dosis correctas</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-patient-action"
+                    onClick={handleVoiceConfirmOptional}
+                    disabled={busy || listening || recordingAudio}
+                  >
+                    <Mic size={28} aria-hidden="true" style={{ flexShrink: 0 }} />
+                    <span>
+                      <span className="btn-patient-action-title">
+                        {listening ? 'Escuchando...' : 'Confirmar hablando (opcional)'}
+                      </span>
+                      <span className="btn-patient-action-sub">Diga &ldquo;Sí, ya la tomé&rdquo; si lo prefiere</span>
+                    </span>
+                  </button>
+                </div>
+
+                {isAudioRecordingSupported() && (
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ minBlockSize: '3.3rem' }}
+                    onClick={() => void handleRecordAudioClip()}
+                    disabled={busy || listening}
+                  >
+                    <Mic size={19} aria-hidden="true" />
+                    <span>{recordingAudio ? 'Grabando... Toque para enviar' : 'Grabar nota de voz'}</span>
+                  </button>
+                )}
+              </>
             )}
-
-            <div className="patient-action-grid">
-              <button
-                type="button"
-                className="btn btn-primary btn-patient-action"
-                onClick={() => onOpenVerifier(activeDose)}
-                disabled={busy}
-              >
-                <Camera size={28} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>
-                  <span className="btn-patient-action-title">Revisar caja con cámara</span>
-                  <span className="btn-patient-action-sub">Comprueba que sea la caja correcta</span>
-                </span>
-              </button>
-
-              <button
-                type="button"
-                className="btn btn-patient-action"
-                onClick={handleVoiceConfirmOptional}
-                disabled={busy || listening || recordingAudio}
-              >
-                <Mic size={28} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>
-                  <span className="btn-patient-action-title">
-                    {listening ? 'Escuchando...' : 'Confirmar con voz (opcional)'}
-                  </span>
-                  <span className="btn-patient-action-sub">Di &ldquo;Sí, ya la tomé&rdquo; si lo prefieres</span>
-                </span>
-              </button>
-            </div>
-
-            {isAudioRecordingSupported() && (
-              <button
-                type="button"
-                className="btn"
-                style={{ minBlockSize: '3.4rem' }}
-                onClick={() => void handleRecordAudioClip()}
-                disabled={busy || listening}
-              >
-                <Mic size={19} aria-hidden="true" />
-                <span>
-                  {recordingAudio
-                    ? 'Grabando... Toca para enviar nota de voz'
-                    : 'Grabar nota de voz (Amazon Transcribe)'}
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="btn btn-danger btn-patient-action"
-              onClick={() => void onRequestHelp(activeDose.dose_id)}
-              disabled={busy}
-            >
-              <AlertTriangle size={30} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>
-                <span className="btn-patient-action-title">Necesito ayuda</span>
-                <span className="btn-patient-action-sub">
-                  Avisa ahora mismo a {caregiverFirstName} para que te llame
-                </span>
-              </span>
-            </button>
           </section>
 
-          {/* Daily Timeline with Direct 1-Tap Confirmation Buttons */}
+          {/* Lista vertical clara de medicinas del día */}
           <section className="card stack-md" aria-labelledby="patient-today-list">
             <div className="page-title-row" style={{ alignItems: 'center' }}>
               <h2 id="patient-today-list" style={{ margin: 0 }}>
-                Tus medicinas de hoy
+                Sus medicinas de hoy
               </h2>
               <span className="badge">
                 {dashboard.summary.confirmed_doses} de {dashboard.summary.total_doses} tomadas
@@ -496,61 +524,81 @@ export const PatientView: React.FC<PatientViewProps> = ({
             </div>
 
             <ol className="patient-timeline">
-              {dashboard.doses.map((d) => (
-                <li key={d.dose_id} className="timeline-item">
-                  <div className="stack-sm" style={{ gap: '0.25rem' }}>
-                    <div className="row-wrap" style={{ gap: '0.5rem' }}>
-                      <strong style={{ fontSize: '1.15rem' }}>{d.scheduled_time} hrs</strong>
-                      <span>— {d.medication_name}</span>
+              {sortedDoses.map((d) => {
+                const medAudit = auditMap.get(d.medication_id);
+                const itemNeedsCaregiver =
+                  d.status === 'ON_HOLD' || medAudit?.validation_status === 'NEGLIGENCE_ALERT';
+                const isSelected = d.dose_id === activeDose.dose_id;
+                return (
+                  <li
+                    key={d.dose_id}
+                    className={`timeline-item ${isSelected ? 'timeline-item-active' : ''}`}
+                  >
+                    <div className="stack-sm" style={{ gap: '0.25rem', flex: 1, minInlineSize: '12rem' }}>
+                      <div className="row-wrap" style={{ gap: '0.45rem' }}>
+                        <strong>
+                          {d.as_needed ? 'Solo si hay dolor' : formatHumanTime(d.scheduled_time)}
+                        </strong>
+                        <span>— {d.medication_name}</span>
+                      </div>
+                      <span className={`pill-box-emblem ${getBoxSwatchClass(d.packaging_description)}`}>
+                        <span className="pill-dot" aria-hidden="true" />
+                        <span>{d.packaging_description}</span>
+                      </span>
                     </div>
-                    <span className={`pill-box-emblem ${getBoxSwatchClass(d.packaging_description)}`}>
-                      <span className="pill-dot" aria-hidden="true" />
-                      <span>{d.packaging_description}</span>
-                    </span>
-                  </div>
 
-                  <div className="row-wrap">
-                    <button
-                      type="button"
-                      className="btn btn-compact"
-                      onClick={() => setSelectedDoseId(d.dose_id)}
-                    >
-                      Ver
-                    </button>
-                    {d.status === 'CONFIRMED' ? (
-                      <span className="badge badge-ok" style={{ fontSize: '0.95rem', padding: '0.4rem 0.85rem' }}>
-                        <CheckCircle2 size={17} aria-hidden="true" />
-                        <span>Tomada</span>
-                      </span>
-                    ) : d.status === 'ESCALATED' || d.status === 'HELP_REQUESTED' ? (
-                      <span className="badge badge-danger" style={{ fontSize: '0.95rem', padding: '0.4rem 0.85rem' }}>
-                        <span>Familia avisada</span>
-                      </span>
-                    ) : (
+                    <div className="row-wrap">
                       <button
                         type="button"
-                        className="btn btn-success btn-compact"
-                        disabled={busy}
-                        onClick={() => void onConfirmDose(d.dose_id)}
+                        className={`btn btn-compact ${isSelected ? 'btn-primary' : ''}`}
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedDoseId(d.dose_id)}
                       >
-                        <CheckCircle2 size={16} aria-hidden="true" />
-                        <span>Ya la tomé</span>
+                        Ver indicaciones
                       </button>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ol>
 
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void onTriggerDemoCall(activeDose.dose_id)}
-              disabled={busy}
-            >
-              <PhoneCall size={20} aria-hidden="true" />
-              <span>Probar llamada entrante de hora de toma ahora</span>
-            </button>
+                      {d.status === 'CONFIRMED' ? (
+                        <>
+                          <span className="badge badge-ok">
+                            <CheckCircle2 size={16} aria-hidden="true" />
+                            <span>Tomada</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busy}
+                            onClick={() => void onUndoConfirmDose(d.dose_id)}
+                          >
+                            <RotateCcw size={15} aria-hidden="true" />
+                            <span>Deshacer</span>
+                          </button>
+                        </>
+                      ) : itemNeedsCaregiver ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-compact"
+                          disabled={busy}
+                          onClick={() => void onRequestHelp(d.dose_id)}
+                        >
+                          <PhoneCall size={15} aria-hidden="true" />
+                          <span>Llamar a {caregiverFirstName}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-success btn-compact"
+                          disabled={busy}
+                          onClick={() => void onConfirmDose(d.dose_id)}
+                        >
+                          <CheckCircle2 size={16} aria-hidden="true" />
+                          <span>Ya la tomé</span>
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
           </section>
         </>
       )}

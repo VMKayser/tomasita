@@ -44,6 +44,7 @@ class PrescriptionRecord:
     ocr_text: str
     easy_read_summary: str
     medication_ids: list[str] = field(default_factory=list)
+    unrecognized_segments: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
 
     def to_dict(self) -> dict[str, Any]:
@@ -66,6 +67,13 @@ class Medication:
     doctor_name: str
     specialty: str
     box_color_hint: str
+    # APPROVED: programado y con llamadas. PENDING_REVIEW: retenido hasta que el cuidador lo apruebe
+    # (alerta clínica grave o datos que no se leyeron de la receta).
+    review_status: str = "APPROVED"
+    review_reasons: list[str] = field(default_factory=list)
+    as_needed: bool = False
+    duration_days: int | None = None
+    missing_fields: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
 
     def to_dict(self) -> dict[str, Any]:
@@ -102,9 +110,11 @@ class DoseEvent:
     packaging_description: str
     instructions_easy: str
     spoken_prompt: str
-    status: str = "SCHEDULED"  # SCHEDULED | RINGING | CONFIRMED | ESCALATED | HELP_REQUESTED
+    status: str = "SCHEDULED"  # SCHEDULED | ON_HOLD | AS_NEEDED | RINGING | CONFIRMED | ESCALATED | HELP_REQUESTED
     confirmation_method: str | None = None
     confirmation_transcript: str | None = None
+    confirmed_by: str | None = None
+    as_needed: bool = False
     wait_seconds: int = 25
     call_started_at: str | None = None
     confirmed_at: str | None = None

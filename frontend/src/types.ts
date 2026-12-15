@@ -24,6 +24,7 @@ export interface PrescriptionRecord {
   ocr_text: string;
   easy_read_summary: string;
   medication_ids: string[];
+  unrecognized_segments?: string[];
   created_at: string;
 }
 
@@ -42,6 +43,12 @@ export interface Medication {
   doctor_name: string;
   specialty: string;
   box_color_hint: string;
+  as_needed?: boolean;
+  duration_days?: number | null;
+  missing_fields?: string[];
+  /** APPROVED: programado. PENDING_REVIEW: en pausa hasta que el cuidador lo apruebe. */
+  review_status?: 'APPROVED' | 'PENDING_REVIEW';
+  review_reasons?: string[];
   created_at: string;
 }
 
@@ -60,7 +67,7 @@ export interface InteractionAlert {
   created_at: string;
 }
 
-export type DoseStatus = 'SCHEDULED' | 'RINGING' | 'CONFIRMED' | 'ESCALATED' | 'HELP_REQUESTED';
+export type DoseStatus = 'SCHEDULED' | 'ON_HOLD' | 'AS_NEEDED' | 'RINGING' | 'CONFIRMED' | 'ESCALATED' | 'HELP_REQUESTED';
 
 export interface DoseEvent {
   dose_id: string;
@@ -75,6 +82,8 @@ export interface DoseEvent {
   status: DoseStatus;
   confirmation_method?: string | null;
   confirmation_transcript?: string | null;
+  confirmed_by?: string | null;
+  as_needed?: boolean;
   wait_seconds: number;
   call_started_at?: string | null;
   confirmed_at?: string | null;
@@ -102,7 +111,7 @@ export interface PillVerificationResult {
   verification_id: string;
   patient_id: string;
   dose_id?: string | null;
-  verdict: 'MATCH' | 'MISMATCH' | 'UNCLEAR_LOOSE_PILL';
+  verdict: 'MATCH' | 'MISMATCH' | 'UNCLEAR_LOOSE_PILL' | 'DOSE_UNCONFIRMED';
   expected_medication: string;
   detected_medication: string;
   confidence: number;
@@ -183,6 +192,8 @@ export interface ClinicalAudit {
   cited_sources: RagCitation[];
   rag_metadata: {
     corpus_source: string;
+    corpus_label?: string;
+    storage_mode?: string;
     documents_indexed: number;
     patient_age_evaluated: number;
     retrieval_engine: string;
@@ -190,6 +201,38 @@ export interface ClinicalAudit {
     standards: string[];
   };
   disclaimer: string;
+}
+
+export interface PreviewMedicationDraft {
+  name: string;
+  active_ingredient: string;
+  dosage: string;
+  frequency_label: string;
+  schedule_times: string[];
+  instructions_easy: string;
+  take_with_food: boolean;
+  packaging_description: string;
+  doctor_name?: string;
+  specialty?: string;
+  box_color_hint?: string;
+  as_needed?: boolean;
+  duration_days?: number | null;
+  missing_fields?: string[];
+}
+
+export interface PrescriptionPreviewResponse {
+  ocr_text: string;
+  ocr_engine: string;
+  extraction_engine: string;
+  specialty: string;
+  doctor_name: string;
+  clinic_name: string;
+  issued_date: string;
+  easy_read_summary: string;
+  medications: PreviewMedicationDraft[];
+  unrecognized_segments: string[];
+  projected_interactions: InteractionAlert[];
+  projected_audit: ClinicalAudit;
 }
 
 export interface RagAskResponse {
@@ -207,6 +250,8 @@ export interface DashboardSummary {
   total_prescriptions: number;
   total_medications: number;
   total_interactions: number;
+  total_safety_alerts?: number;
+  pending_review_count?: number;
   rag_critical_alerts?: number;
   rag_safety_score?: number;
   total_doses: number;

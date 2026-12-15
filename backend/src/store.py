@@ -47,6 +47,12 @@ def _from_dynamo(value: Any) -> Any:
     return value
 
 
+def _safe_construct(cls: type[Any], data: dict[str, Any]) -> Any:
+    allowed = cls.__dataclass_fields__
+    filtered = {k: v for k, v in data.items() if k in allowed}
+    return cls(**filtered)
+
+
 class DataStore(ABC):
     @abstractmethod
     def get_patient(self, patient_id: str) -> PatientProfile: ...
@@ -163,7 +169,7 @@ class LocalJsonStore(DataStore):
             raw = self._read_raw()
             bucket = self._ensure_patient_bucket(raw, patient_id)
             self._write_raw(raw)
-            return PatientProfile(**bucket["profile"])
+            return _safe_construct(PatientProfile, bucket["profile"])
 
     def save_patient(self, patient: PatientProfile) -> None:
         with self._lock:
@@ -177,7 +183,9 @@ class LocalJsonStore(DataStore):
         with self._lock:
             raw = self._read_raw()
             bucket = self._ensure_patient_bucket(raw, patient_id)
-            return [PrescriptionRecord(**item) for item in bucket.get("prescriptions", [])]
+            items = [_safe_construct(PrescriptionRecord, item) for item in bucket.get("prescriptions", [])]
+            items.sort(key=lambda r: r.created_at, reverse=True)
+            return items
 
     def save_prescription(self, prescription: PrescriptionRecord) -> None:
         with self._lock:
@@ -192,7 +200,7 @@ class LocalJsonStore(DataStore):
         with self._lock:
             raw = self._read_raw()
             bucket = self._ensure_patient_bucket(raw, patient_id)
-            return [Medication(**item) for item in bucket.get("medications", [])]
+            return [_safe_construct(Medication, item) for item in bucket.get("medications", [])]
 
     def save_medication(self, medication: Medication) -> None:
         with self._lock:
@@ -211,7 +219,7 @@ class LocalJsonStore(DataStore):
             kept: list[dict[str, Any]] = []
             for item in bucket.get("medications", []):
                 if item.get("medication_id") == medication_id and removed is None:
-                    removed = Medication(**item)
+                    removed = _safe_construct(Medication, item)
                 else:
                     kept.append(item)
             bucket["medications"] = kept
@@ -226,7 +234,7 @@ class LocalJsonStore(DataStore):
             kept: list[dict[str, Any]] = []
             for item in bucket.get("doses", []):
                 if item.get("medication_id") == medication_id:
-                    removed.append(DoseEvent(**item))
+                    removed.append(_safe_construct(DoseEvent, item))
                 else:
                     kept.append(item)
             bucket["doses"] = kept
@@ -237,7 +245,7 @@ class LocalJsonStore(DataStore):
         with self._lock:
             raw = self._read_raw()
             bucket = self._ensure_patient_bucket(raw, patient_id)
-            return [InteractionAlert(**item) for item in bucket.get("interaction_alerts", [])]
+            return [_safe_construct(InteractionAlert, item) for item in bucket.get("interaction_alerts", [])]
 
     def replace_interaction_alerts(self, patient_id: str, alerts: list[InteractionAlert]) -> None:
         with self._lock:
@@ -250,7 +258,7 @@ class LocalJsonStore(DataStore):
         with self._lock:
             raw = self._read_raw()
             bucket = self._ensure_patient_bucket(raw, patient_id)
-            doses = [DoseEvent(**item) for item in bucket.get("doses", [])]
+            doses = [_safe_construct(DoseEvent, item) for item in bucket.get("doses", [])]
             doses.sort(key=lambda d: d.scheduled_time)
             return doses
 
@@ -260,7 +268,7 @@ class LocalJsonStore(DataStore):
             for bucket in raw.get("patients", {}).values():
                 for item in bucket.get("doses", []):
                     if item.get("dose_id") == dose_id:
-                        return DoseEvent(**item)
+                        return _safe_construct(DoseEvent, item)
             return None
 
     def save_dose(self, dose: DoseEvent) -> None:
@@ -277,7 +285,7 @@ class LocalJsonStore(DataStore):
         with self._lock:
             raw = self._read_raw()
             bucket = self._ensure_patient_bucket(raw, patient_id)
-            alerts = [CaregiverAlert(**item) for item in bucket.get("caregiver_alerts", [])]
+            alerts = [_safe_construct(CaregiverAlert, item) for item in bucket.get("caregiver_alerts", [])]
             alerts.sort(key=lambda a: a.created_at, reverse=True)
             return alerts
 
@@ -294,7 +302,7 @@ class LocalJsonStore(DataStore):
         with self._lock:
             raw = self._read_raw()
             bucket = self._ensure_patient_bucket(raw, patient_id)
-            events = [TelemetryEvent(**item) for item in bucket.get("telemetry", [])]
+            events = [_safe_construct(TelemetryEvent, item) for item in bucket.get("telemetry", [])]
             events.sort(key=lambda t: t.created_at, reverse=True)
             return events[:40]
 
@@ -310,7 +318,7 @@ class LocalJsonStore(DataStore):
         with self._lock:
             raw = self._read_raw()
             bucket = self._ensure_patient_bucket(raw, patient_id)
-            items = [PillVerificationResult(**item) for item in bucket.get("verifications", [])]
+            items = [_safe_construct(PillVerificationResult, item) for item in bucket.get("verifications", [])]
             items.sort(key=lambda v: v.created_at, reverse=True)
             return items[:20]
 
@@ -326,7 +334,9 @@ class LocalJsonStore(DataStore):
         with self._lock:
             raw = self._read_raw()
             existing = raw.get("patients", {}).get(patient_id, {}).get("profile")
-            profile = PatientProfile(**existing) if existing else default_patient_profile(patient_id)
+            profile = (
+                _safe_construct(PatientProfile, existing) if existing else default_patient_profile(patient_id)
+            )
             profile.patient_language = "es"
             profile.updated_at = utc_now_iso()
             raw.setdefault("patients", {})[patient_id] = {
@@ -389,7 +399,7 @@ class DynamoDBStore(DataStore):
             profile = default_patient_profile(patient_id)
             self.save_patient(profile)
             return profile
-        return PatientProfile(**_from_dynamo(item))
+        return _safe_construct(PatientProfile, _from_dynamo(item))
 
     def save_patient(self, patient: PatientProfile) -> None:
         patient.updated_at = utc_now_iso()
@@ -397,7 +407,9 @@ class DynamoDBStore(DataStore):
 
     def list_prescriptions(self, patient_id: str) -> list[PrescriptionRecord]:
         items = self._query_records(patient_id, "RX#")
-        return [PrescriptionRecord(**self._strip_key(i)) for i in items]
+        records = [_safe_construct(PrescriptionRecord, self._strip_key(i)) for i in items]
+        records.sort(key=lambda r: r.created_at, reverse=True)
+        return records
 
     def save_prescription(self, prescription: PrescriptionRecord) -> None:
         self._put_record(
@@ -408,7 +420,7 @@ class DynamoDBStore(DataStore):
 
     def list_medications(self, patient_id: str) -> list[Medication]:
         items = self._query_records(patient_id, "MED#")
-        return [Medication(**self._strip_key(i)) for i in items]
+        return [_safe_construct(Medication, self._strip_key(i)) for i in items]
 
     def save_medication(self, medication: Medication) -> None:
         self._put_record(
@@ -424,7 +436,7 @@ class DynamoDBStore(DataStore):
         if not item:
             return None
         self.records_tbl.delete_item(Key={"patient_id": patient_id, "record_key": record_key})
-        return Medication(**self._strip_key(_from_dynamo(item)))
+        return _safe_construct(Medication, self._strip_key(_from_dynamo(item)))
 
     def delete_doses_for_medication(self, patient_id: str, medication_id: str) -> list[DoseEvent]:
         doses = self.list_doses(patient_id)
@@ -437,7 +449,7 @@ class DynamoDBStore(DataStore):
 
     def list_interaction_alerts(self, patient_id: str) -> list[InteractionAlert]:
         items = self._query_records(patient_id, "INT#")
-        return [InteractionAlert(**self._strip_key(i)) for i in items]
+        return [_safe_construct(InteractionAlert, self._strip_key(i)) for i in items]
 
     def replace_interaction_alerts(self, patient_id: str, alerts: list[InteractionAlert]) -> None:
         existing = self._query_records(patient_id, "INT#")
@@ -457,7 +469,7 @@ class DynamoDBStore(DataStore):
             KeyConditionExpression=Key("patient_id").eq(patient_id),
         )
         items = [_from_dynamo(i) for i in resp.get("Items", [])]
-        doses = [DoseEvent(**i) for i in items]
+        doses = [_safe_construct(DoseEvent, i) for i in items]
         doses.sort(key=lambda d: d.scheduled_time)
         return doses
 
@@ -466,7 +478,7 @@ class DynamoDBStore(DataStore):
         item = resp.get("Item")
         if not item:
             return None
-        return DoseEvent(**_from_dynamo(item))
+        return _safe_construct(DoseEvent, _from_dynamo(item))
 
     def save_dose(self, dose: DoseEvent) -> None:
         dose.updated_at = utc_now_iso()
@@ -474,7 +486,7 @@ class DynamoDBStore(DataStore):
 
     def list_caregiver_alerts(self, patient_id: str) -> list[CaregiverAlert]:
         items = self._query_records(patient_id, "ALERT#")
-        alerts = [CaregiverAlert(**self._strip_key(i)) for i in items]
+        alerts = [_safe_construct(CaregiverAlert, self._strip_key(i)) for i in items]
         alerts.sort(key=lambda a: a.created_at, reverse=True)
         return alerts
 
@@ -487,7 +499,7 @@ class DynamoDBStore(DataStore):
 
     def list_telemetry(self, patient_id: str) -> list[TelemetryEvent]:
         items = self._query_records(patient_id, "TEL#")
-        events = [TelemetryEvent(**self._strip_key(i)) for i in items]
+        events = [_safe_construct(TelemetryEvent, self._strip_key(i)) for i in items]
         events.sort(key=lambda t: t.created_at, reverse=True)
         return events[:40]
 
@@ -500,7 +512,7 @@ class DynamoDBStore(DataStore):
 
     def list_verifications(self, patient_id: str) -> list[PillVerificationResult]:
         items = self._query_records(patient_id, "VER#")
-        results = [PillVerificationResult(**self._strip_key(i)) for i in items]
+        results = [_safe_construct(PillVerificationResult, self._strip_key(i)) for i in items]
         results.sort(key=lambda v: v.created_at, reverse=True)
         return results[:20]
 

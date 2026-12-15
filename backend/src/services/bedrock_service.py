@@ -38,211 +38,377 @@ def _extract_json_block(text: str) -> dict[str, Any] | None:
         return None
 
 
-def _rule_based_prescription_parse(ocr_text: str) -> dict[str, Any]:
-    norm = normalize_text(ocr_text)
-    specialty = "Medicina General"
-    doctor_name = "Médico Tratante (Demo)"
-    clinic_name = "Clínica Demo"
+_DRUG_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "tokens": ("losartan",),
+        "canonical": "Losartán",
+        "active": "Losartán potásico",
+        "default_mg": "50",
+        "purpose": "cuidar su presión arterial",
+        "unit": "tableta",
+        "take_with_food": False,
+    },
+    {
+        "tokens": ("enalapril",),
+        "canonical": "Enalapril",
+        "active": "Enalapril",
+        "default_mg": "10",
+        "purpose": "controlar su presión arterial",
+        "unit": "tableta",
+        "take_with_food": False,
+    },
+    {
+        "tokens": ("acetilsalicilico", "aspirina"),
+        "canonical": "Ácido Acetilsalicílico",
+        "active": "Ácido acetilsalicílico",
+        "default_mg": "100",
+        "purpose": "cuidar su circulación y prevenir coágulos",
+        "unit": "tableta",
+        "take_with_food": True,
+    },
+    {
+        "tokens": ("metformina",),
+        "canonical": "Metformina",
+        "active": "Metformina",
+        "default_mg": "850",
+        "purpose": "mantener estable el azúcar en sangre",
+        "unit": "tableta",
+        "take_with_food": True,
+    },
+    {
+        "tokens": ("glibenclamida", "gliburida"),
+        "canonical": "Glibenclamida",
+        "active": "Glibenclamida",
+        "default_mg": "5",
+        "purpose": "controlar el azúcar en sangre (requiere revisión geriátrica)",
+        "unit": "tableta",
+        "take_with_food": True,
+    },
+    {
+        "tokens": ("ibuprofeno",),
+        "canonical": "Ibuprofeno",
+        "active": "Ibuprofeno",
+        "default_mg": "400",
+        "purpose": "aliviar el dolor o inflamación",
+        "unit": "tableta",
+        "take_with_food": True,
+    },
+    {
+        "tokens": ("naproxeno",),
+        "canonical": "Naproxeno",
+        "active": "Naproxeno",
+        "default_mg": "500",
+        "purpose": "aliviar dolor muscular o articular",
+        "unit": "tableta",
+        "take_with_food": True,
+    },
+    {
+        "tokens": ("diclofenaco",),
+        "canonical": "Diclofenaco",
+        "active": "Diclofenaco",
+        "default_mg": "50",
+        "purpose": "aliviar dolor articular o inflamación",
+        "unit": "tableta",
+        "take_with_food": True,
+    },
+    {
+        "tokens": ("ketorolaco",),
+        "canonical": "Ketorolaco",
+        "active": "Ketorolaco",
+        "default_mg": "10",
+        "purpose": "aliviar dolor agudo (requiere revisión geriátrica urgente)",
+        "unit": "tableta",
+        "take_with_food": True,
+    },
+    {
+        "tokens": ("diazepam",),
+        "canonical": "Diazepam",
+        "active": "Diazepam",
+        "default_mg": "10",
+        "purpose": "relajar músculos o conciliar el sueño (alto riesgo en adulto mayor)",
+        "unit": "tableta",
+        "take_with_food": False,
+    },
+    {
+        "tokens": ("omeprazol", "pantoprazol", "esomeprazol"),
+        "canonical": "Omeprazol",
+        "active": "Omeprazol",
+        "default_mg": "20",
+        "purpose": "proteger su estómago de la acidez",
+        "unit": "cápsula",
+        "take_with_food": False,
+    },
+    {
+        "tokens": ("paracetamol", "acetaminofen"),
+        "canonical": "Paracetamol",
+        "active": "Paracetamol",
+        "default_mg": "500",
+        "purpose": "aliviar dolor suave o fiebre sin irritar el estómago",
+        "unit": "tableta",
+        "take_with_food": False,
+    },
+    {
+        "tokens": ("amoxicilina",),
+        "canonical": "Amoxicilina",
+        "active": "Amoxicilina",
+        "default_mg": "500",
+        "purpose": "combatir infecciones bacterianas",
+        "unit": "cápsula",
+        "take_with_food": False,
+    },
+)
 
-    if "cardiologia" in norm or "carlos mendoza" in norm:
+_HEADER_PATTERNS = (
+    "clinica ",
+    "centro medico",
+    "unidad de ",
+    "consultorio ",
+    "especialidad:",
+    "medico:",
+    "paciente:",
+    "edad:",
+    "fecha ",
+    "rp /",
+    "prescripcion",
+    "indicaciones adicionales",
+    "no suspender",
+    "tomar siempre acompanada",
+    "revisar compatibilidad",
+    "muestra sintetica",
+    "firma medica",
+    "horario:",
+)
+
+
+def _split_prescription_clauses(ocr_text: str) -> list[str]:
+    """Split raw prescription text into numbered blocks, lines, or sentence clauses."""
+    raw_lines = [line.strip() for line in (ocr_text or "").splitlines() if line.strip()]
+    # Merge 'Horario: ...' lines with previous numbered medication line when it looks like a synthetic Rx
+    merged: list[str] = []
+    for line in raw_lines:
+        lnorm = normalize_text(line)
+        if merged and lnorm.startswith("horario:") and not re.match(r"^\d+\.", line):
+            merged[-1] = f"{merged[-1]} {line}"
+        else:
+            merged.append(line)
+
+    clauses: list[str] = []
+    for chunk in merged:
+        if re.match(r"^\d+\.\s*", chunk):
+            # Keep synthetic numbered prescriptions together with their Horario:/Caja lines
+            clauses.append(chunk)
+            continue
+        # Further split inline free-text sentences (e.g., "Enalapril 10 mg cada 12 horas. Omeprazol 20 mg en ayunas")
+        parts = [p.strip() for p in re.split(r"(?<=[.;])\s+(?=[A-ZÁÉÍÓÚÑ0-9])", chunk) if p.strip()]
+        if len(parts) > 1:
+            clauses.extend(parts)
+        else:
+            clauses.append(chunk)
+    return clauses
+
+
+def _extract_mg_from_text(text: str) -> float | None:
+    norm = normalize_text(text)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(mg|g)\b", norm)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return val * 1000.0 if m.group(2) == "g" else val
+
+
+def _extract_explicit_times(norm_clause: str) -> list[str]:
+    found: list[str] = []
+    for hh_str, mm_str, ampm in re.findall(r"\b(\d{1,2}):(\d{2})\s*(am|pm)?\b", norm_clause):
+        hh = int(hh_str)
+        mm = int(mm_str)
+        if mm > 59 or hh > 23:
+            continue
+        if ampm == "pm" and 1 <= hh < 12:
+            hh += 12
+        elif ampm == "am" and hh == 12:
+            hh = 0
+        slot = f"{hh:02d}:{mm:02d}"
+        if slot not in found:
+            found.append(slot)
+    return found
+
+
+def _rule_based_prescription_parse(ocr_text: str) -> dict[str, Any]:
+    norm_full = normalize_text(ocr_text)
+    specialty = ""
+    doctor_name = ""
+    clinic_name = ""
+    issued_date = ""
+
+    if "cardiologia" in norm_full or "carlos mendoza" in norm_full:
         specialty = "Cardiología"
         doctor_name = "Dr. Carlos Mendoza"
         clinic_name = "Clínica del Corazón San Lucas (Demo)"
-    elif "endocrinologia" in norm or "elena vargas" in norm:
+        issued_date = "2026-12-12"
+    elif "endocrinologia" in norm_full or "elena vargas" in norm_full:
         specialty = "Endocrinología"
         doctor_name = "Dra. Elena Vargas"
         clinic_name = "Centro Médico Metabólico del Valle (Demo)"
-    elif "traumatologia" in norm or "javier morales" in norm:
+        issued_date = "2026-12-12"
+    elif "traumatologia" in norm_full or "javier morales" in norm_full:
         specialty = "Traumatología"
         doctor_name = "Dr. Javier Morales"
         clinic_name = "Unidad de Ortopedia y Traumatología (Demo)"
-    elif "urgencias" in norm or "demo alerta" in norm or "negligencia" in norm:
+        issued_date = "2026-12-13"
+    elif "urgencias" in norm_full or "demo alerta" in norm_full or "negligencia" in norm_full:
         specialty = "Urgencias"
         doctor_name = "Dr. Demo Alerta"
-        clinic_name = "Consultorio Externo de Urgencias (Demo RAG)"
+        clinic_name = "Consultorio Externo de Urgencias (Demo)"
+        issued_date = "2026-12-14"
+    else:
+        spec_m = re.search(r"especialidad:\s*([^\n]+)", ocr_text or "", re.IGNORECASE)
+        doc_m = re.search(r"m[eé]dico:\s*([^|\n]+)", ocr_text or "", re.IGNORECASE)
+        if spec_m:
+            specialty = spec_m.group(1).strip()
+        if doc_m:
+            doctor_name = doc_m.group(1).strip()
 
     meds: list[dict[str, Any]] = []
-    if "losartan" in norm:
-        meds.append(
-            {
-                "name": "Losartán 50 mg",
-                "active_ingredient": "Losartán potásico",
-                "dosage": "1 tableta (50 mg)",
-                "frequency_label": "Cada 24 horas por la mañana",
-                "schedule_times": ["08:00"],
-                "instructions_easy": (
-                    "Toma 1 pastilla de Losartán cada mañana a las 8:00 con un vaso de agua para cuidar tu presión."
-                ),
-                "take_with_food": False,
-                "packaging_description": "Caja azul y blanca de 30 tabletas",
-                "box_color_hint": "azul y blanca",
-            }
+    unrecognized_segments: list[str] = []
+
+    clauses = _split_prescription_clauses(ocr_text)
+    for clause in clauses:
+        cnorm = normalize_text(clause)
+        if not cnorm:
+            continue
+
+        matched_entry = next(
+            (item for item in _DRUG_CATALOG if any(tok in cnorm for tok in item["tokens"])),
+            None,
         )
-    if "acetilsalicilico" in norm or "aspirina" in norm:
-        meds.append(
-            {
-                "name": "Ácido Acetilsalicílico 100 mg",
-                "active_ingredient": "Ácido acetilsalicílico",
-                "dosage": "1 tableta (100 mg)",
-                "frequency_label": "1 vez al día después de comer",
-                "schedule_times": ["14:00"],
-                "instructions_easy": (
-                    "Toma 1 pastilla al mediodía a las 2:00 de la tarde después de tu comida para cuidar el estómago."
-                ),
-                "take_with_food": True,
-                "packaging_description": "Caja blanca con franja roja",
-                "box_color_hint": "blanca con franja roja",
-            }
+        if not matched_entry:
+            # Skip known headers / clinic notes; flag unrecognized clinical segments!
+            if not any(cnorm.startswith(hp) or hp in cnorm for hp in _HEADER_PATTERNS):
+                cleaned_clause = clause.strip().rstrip(".")
+                if len(cleaned_clause) >= 4:
+                    unrecognized_segments.append(cleaned_clause)
+            continue
+
+        mg_val = _extract_mg_from_text(clause)
+        mg_str = (
+            f"{int(mg_val)}"
+            if mg_val is not None and mg_val == int(mg_val)
+            else (f"{mg_val:g}" if mg_val is not None else matched_entry["default_mg"])
         )
-    if "metformina" in norm:
-        meds.append(
-            {
-                "name": "Metformina 850 mg",
-                "active_ingredient": "Metformina",
-                "dosage": "1 tableta (850 mg)",
-                "frequency_label": "2 veces al día con desayuno y cena",
-                "schedule_times": ["08:00", "20:00"],
-                "instructions_easy": (
-                    "Toma 1 pastilla con tu desayuno a las 8:00 y otra con tu cena a las 8:00 de la noche, siempre con comida."
-                ),
-                "take_with_food": True,
-                "packaging_description": "Caja verde y blanca de 30 tabletas",
-                "box_color_hint": "verde y blanca",
-            }
+        display_name = f"{matched_entry['canonical']} {mg_str} mg"
+
+        # Duration in days
+        dur_match = re.search(r"por\s+(\d{1,3})\s+d[ií]as\b", cnorm)
+        duration_days = int(dur_match.group(1)) if dur_match else None
+
+        # As-needed ("si hay dolor" / "a demanda")
+        as_needed = any(
+            kw in cnorm for kw in ("si hay dolor", "si tiene dolor", "en caso de dolor", "a demanda", "segun dolor")
         )
-    if "ibuprofeno" in norm:
-        mg_match = re.search(r"ibuprofeno[^\n]{0,24}?(\d{3,4})\s*mg", norm)
-        dose_mg = mg_match.group(1) if mg_match else "400"
-        if "cada 6" in norm or "06:00" in norm or "4 veces" in norm:
-            schedule_times = ["06:00", "12:00", "18:00", "23:59"]
-            freq_label = "Cada 6 horas (4 veces al día)"
+
+        # Packaging: extract ONLY if explicitly present in text, otherwise keep empty so review asks!
+        pack_desc = ""
+        color_hint = ""
+        pack_m = re.search(r"(caja\s+[^.\n;]+)", clause, re.IGNORECASE)
+        if pack_m:
+            pack_desc = pack_m.group(1).strip().rstrip(".")
+            color_hint = pack_desc.replace("Caja ", "").replace("caja ", "")
+
+        # Schedule times: extract explicit HH:MM first
+        explicit_times = _extract_explicit_times(cnorm)
+        schedule_times: list[str] = list(explicit_times)
+
+        # Frequency label (no broken templates)
+        freq_label = ""
+        every_h = re.search(r"cada\s+(\d{1,2})\s*(?:h|hr|hrs|hora|horas)\b", cnorm)
+        if as_needed:
+            freq_label = "Solo si hay dolor (a demanda)"
+        elif every_h:
+            hours = int(every_h.group(1))
+            freq_label = f"Cada {hours} horas"
+            if hours == 24 and not schedule_times:
+                schedule_times = ["08:00"]
+        elif "desayuno" in cnorm and "cena" in cnorm:
+            freq_label = "2 veces al día (con desayuno y cena)"
+            if not schedule_times:
+                schedule_times = ["08:00", "20:00"]
+        elif "en ayunas" in cnorm:
+            freq_label = "1 vez al día en ayunas"
+        elif "1 vez al dia" in cnorm or "una vez al dia" in cnorm:
+            freq_label = "1 vez al día"
+        elif schedule_times:
+            freq_label = "1 vez al día" if len(schedule_times) == 1 else f"{len(schedule_times)} veces al día"
         else:
-            schedule_times = ["16:00"]
-            freq_label = "Cada 8 horas si hay dolor"
+            freq_label = "Según indicación médica"
+
+        missing_fields: list[str] = []
+        if not doctor_name:
+            missing_fields.append("médico")
+        if not pack_desc:
+            missing_fields.append("empaque o color de caja")
+        if not schedule_times and not as_needed:
+            missing_fields.append("horario exacto")
+
+        take_with_food = matched_entry["take_with_food"] or any(
+            kw in cnorm for kw in ("con alimento", "despues de comer", "con comida", "desayuno", "cena")
+        )
+        if "en ayunas" in cnorm:
+            take_with_food = False
+
+        unit = matched_entry["unit"]
+        if as_needed:
+            easy_inst = (
+                f"Tome 1 {unit} de {display_name} únicamente si tiene dolor, siempre con alimento y bajo aprobación médica."
+            )
+        elif "en ayunas" in cnorm:
+            easy_inst = (
+                f"Tome 1 {unit} de {display_name} en ayunas antes del desayuno para {matched_entry['purpose']}."
+            )
+        elif schedule_times:
+            easy_inst = f"Tome 1 {unit} de {display_name} para {matched_entry['purpose']}."
+            if take_with_food:
+                easy_inst += " Tómela después de comer."
+            else:
+                easy_inst += " Tómela con un vaso de agua."
+        else:
+            easy_inst = f"Tome 1 {unit} de {display_name} ({freq_label.lower()}) para {matched_entry['purpose']}."
+
+        if duration_days:
+            easy_inst += f" Duración indicada: {duration_days} días."
+
         meds.append(
             {
-                "name": f"Ibuprofeno {dose_mg} mg",
-                "active_ingredient": "Ibuprofeno",
-                "dosage": f"1 tableta ({dose_mg} mg)",
+                "name": display_name,
+                "active_ingredient": matched_entry["active"],
+                "dosage": f"1 {unit} ({mg_str} mg)",
                 "frequency_label": freq_label,
                 "schedule_times": schedule_times,
-                "instructions_easy": (
-                    f"Revisa la alerta clínica antes de tomar {dose_mg} mg de Ibuprofeno; tómala solo con alimento y aprobación médica."
-                    if int(dose_mg) >= 600 or len(schedule_times) >= 4
-                    else "Solo si tienes dolor fuerte en la rodilla y tu médico lo aprobó, tómala con alimento. Revisa la alerta familiar antes."
-                ),
-                "take_with_food": True,
-                "packaging_description": f"Caja naranja y blanca ({dose_mg} mg)",
-                "box_color_hint": "naranja y blanca",
-            }
-        )
-    if "diazepam" in norm:
-        mg_match = re.search(r"diazepam[^\n]{0,20}?(\d{1,3})\s*mg", norm)
-        dose_mg = mg_match.group(1) if mg_match else "10"
-        meds.append(
-            {
-                "name": f"Diazepam {dose_mg} mg",
-                "active_ingredient": "Diazepam",
-                "dosage": f"1 tableta ({dose_mg} mg)",
-                "frequency_label": "Cada 12 horas" if "12" in norm or "21:00" in norm else "Cada 24 horas",
-                "schedule_times": ["09:00", "21:00"] if "12" in norm or "21:00" in norm else ["21:00"],
-                "instructions_easy": (
-                    "Advertencia importante en adulto mayor: puede provocar sueño profundo y riesgo de caídas. Consulta a tu médico antes de tomarlo."
-                ),
-                "take_with_food": False,
-                "packaging_description": f"Caja morada y gris ({dose_mg} mg)",
-                "box_color_hint": "morada",
-            }
-        )
-    if "omeprazol" in norm:
-        meds.append(
-            {
-                "name": "Omeprazol 20 mg",
-                "active_ingredient": "Omeprazol",
-                "dosage": "1 cápsula (20 mg)",
-                "frequency_label": "Cada 24 horas en ayunas",
-                "schedule_times": ["07:30"],
-                "instructions_easy": "Toma 1 cápsula en ayunas antes del desayuno para proteger el estómago.",
-                "take_with_food": False,
-                "packaging_description": "Caja morada y blanca",
-                "box_color_hint": "morada y blanca",
-            }
-        )
-    if "paracetamol" in norm or "acetaminofen" in norm:
-        mg_match = re.search(r"(?:paracetamol|acetaminofen)[^\n]{0,20}?(\d{3,4})\s*mg", norm)
-        dose_mg = mg_match.group(1) if mg_match else "500"
-        meds.append(
-            {
-                "name": f"Paracetamol {dose_mg} mg",
-                "active_ingredient": "Paracetamol",
-                "dosage": f"1 tableta ({dose_mg} mg)",
-                "frequency_label": "Cada 8 horas si hay dolor o fiebre",
-                "schedule_times": ["08:00", "16:00", "22:00"],
-                "instructions_easy": f"Toma 1 tableta de {dose_mg} mg con agua para el dolor suave o la fiebre sin irritar tu estómago.",
-                "take_with_food": False,
-                "packaging_description": "Caja azul y gris",
-                "box_color_hint": "azul",
-            }
-        )
-    if "glibenclamida" in norm:
-        mg_match = re.search(r"glibenclamida[^\n]{0,20}?(\d+(?:\.\d+)?)\s*mg", norm)
-        dose_mg = mg_match.group(1) if mg_match else "5"
-        meds.append(
-            {
-                "name": f"Glibenclamida {dose_mg} mg",
-                "active_ingredient": "Glibenclamida",
-                "dosage": f"1 tableta ({dose_mg} mg)",
-                "frequency_label": "Antes del desayuno",
-                "schedule_times": ["08:00"],
-                "instructions_easy": "Vigila mareos o sudor frío por bajón de azúcar y revisa la alerta geriátrica con tu médico.",
-                "take_with_food": True,
-                "packaging_description": "Caja blanca",
-                "box_color_hint": "blanca",
-            }
-        )
-    if "ketorolaco" in norm:
-        mg_match = re.search(r"ketorolaco[^\n]{0,20}?(\d{1,3})\s*mg", norm)
-        dose_mg = mg_match.group(1) if mg_match else "10"
-        meds.append(
-            {
-                "name": f"Ketorolaco {dose_mg} mg",
-                "active_ingredient": "Ketorolaco",
-                "dosage": f"1 tableta ({dose_mg} mg)",
-                "frequency_label": "Cada 8 horas (corto plazo)",
-                "schedule_times": ["08:00", "16:00", "23:00"],
-                "instructions_easy": "Revisa la alerta médica de adulto mayor antes de tomar este analgésico.",
-                "take_with_food": True,
-                "packaging_description": "Caja naranja",
-                "box_color_hint": "naranja",
+                "instructions_easy": easy_inst,
+                "take_with_food": take_with_food,
+                "packaging_description": pack_desc,
+                "box_color_hint": color_hint,
+                "as_needed": as_needed,
+                "duration_days": duration_days,
+                "missing_fields": missing_fields,
             }
         )
 
-    if not meds:
-        first_line = next((line.strip() for line in ocr_text.splitlines() if line.strip()), "Medicamento indicado")
-        meds.append(
-            {
-                "name": first_line[:60],
-                "active_ingredient": first_line[:40],
-                "dosage": "1 dosis según receta",
-                "frequency_label": "Horario indicado",
-                "schedule_times": ["09:00"],
-                "instructions_easy": f"Sigue la indicación de tu receta: {first_line[:120]}.",
-                "take_with_food": True,
-                "packaging_description": "Verificar caja original con el cuidador",
-                "box_color_hint": "según empaque",
-            }
-        )
+    med_names = ", ".join(m["name"] for m in meds) if meds else "sin medicamentos identificados"
+    doc_label = doctor_name or "médico sin especificar"
+    spec_label = specialty or "receta revisada"
+    if meds:
+        summary = f"Receta ({spec_label}, {doc_label}): se detectaron {len(meds)} medicamento(s) ({med_names})."
+    else:
+        summary = "No se identificaron medicamentos conocidos en el texto proporcionado."
 
-    med_names = ", ".join(m["name"] for m in meds)
     return {
         "specialty": specialty,
         "doctor_name": doctor_name,
         "clinic_name": clinic_name,
-        "issued_date": "2026-12-13",
-        "easy_read_summary": (
-            f"Receta de {specialty} ({doctor_name}): se agregaron {len(meds)} medicamento(s) al calendario ({med_names})."
-        ),
+        "issued_date": issued_date,
+        "easy_read_summary": summary,
         "medications": meds,
+        "unrecognized_segments": unrecognized_segments,
     }
 
 
@@ -255,6 +421,9 @@ def _rule_based_pill_verification(
     hint = normalize_text(f"{sample_id or ''} {ocr_text}")
     expected_name = expected_med.name if expected_med else "Losartán 50 mg"
     expected_key = normalize_text(expected_name)
+    expected_mg = _extract_mg_from_text(
+        f"{expected_med.name} {expected_med.dosage}" if expected_med else expected_name
+    )
 
     if "suelta" in hint or not hint.strip():
         return {
@@ -263,43 +432,87 @@ def _rule_based_pill_verification(
             "confidence": 0.96,
             "easy_read_message": (
                 "No puedo confirmar esta pastilla porque está suelta y sin caja. "
-                f"Por seguridad, muéstrame la caja de {expected_name} o pide ayuda a tu familiar."
+                f"Por su seguridad, muestre la caja de {expected_name} o pida ayuda a su familiar."
             ),
             "safety_note": (
-                "Regla de seguridad Tomasita: nunca validar tabletas blancas sueltas sin empaque o blíster legible."
+                "Regla de seguridad: nunca confirmar tabletas sueltas sin empaque o blíster legible."
             ),
         }
 
     detected_label = "Medicamento no identificado"
-    for candidate_key, display in (
-        ("losartan", "Losartán 50 mg (Caja azul y blanca)"),
-        ("metformina", "Metformina 850 mg (Caja verde y blanca)"),
-        ("ibuprofeno", "Ibuprofeno 400 mg (Caja naranja y blanca)"),
-        ("diazepam", "Diazepam 10 mg (Caja morada y gris)"),
-        ("acetilsalicilico", "Ácido Acetilsalicílico 100 mg (Caja blanca y roja)"),
-        ("aspirina", "Ácido Acetilsalicílico 100 mg (Caja blanca y roja)"),
+    detected_mg: float | None = _extract_mg_from_text(ocr_text)
+    for candidate_key, display, fallback_mg in (
+        ("losartan", "Losartán 50 mg (Caja azul y blanca)", 50.0),
+        ("enalapril", "Enalapril 10 mg", 10.0),
+        ("metformina", "Metformina 850 mg (Caja verde y blanca)", 850.0),
+        ("ibuprofeno", "Ibuprofeno 400 mg (Caja naranja y blanca)", 400.0),
+        ("diazepam", "Diazepam 10 mg (Caja morada y gris)", 10.0),
+        ("acetilsalicilico", "Ácido Acetilsalicílico 100 mg (Caja blanca y roja)", 100.0),
+        ("aspirina", "Ácido Acetilsalicílico 100 mg (Caja blanca y roja)", 100.0),
     ):
         if candidate_key in hint:
-            detected_label = display
+            if detected_mg is None and sample_id and sample_id.startswith("caja-"):
+                detected_mg = fallback_mg
+            mg_txt = f" {int(detected_mg)} mg" if detected_mg and detected_mg == int(detected_mg) else ""
+            detected_label = (
+                display
+                if (detected_mg is None or abs(detected_mg - fallback_mg) < 0.1)
+                else f"{candidate_key.capitalize()}{mg_txt}"
+            )
             break
 
-    # Check against expected medication
+    # Check against expected medication token
     expected_token = ""
-    for token in ("losartan", "metformina", "ibuprofeno", "diazepam", "acetilsalicilico", "aspirina", "omeprazol"):
+    for token in (
+        "losartan",
+        "enalapril",
+        "metformina",
+        "ibuprofeno",
+        "diazepam",
+        "acetilsalicilico",
+        "aspirina",
+        "omeprazol",
+        "paracetamol",
+    ):
         if token in expected_key:
             expected_token = token
             break
 
     if expected_token and expected_token in hint:
+        # Critical fix (P0-5): validate dose strength in mg as well!
+        if expected_mg is not None and detected_mg is None:
+            return {
+                "verdict": "UNCLEAR_LOOSE_PILL",
+                "detected_medication": f"{detected_label} (dosis en mg no visible)",
+                "confidence": 0.72,
+                "easy_read_message": (
+                    f"No pude confirmar la dosis en miligramos en la caja. "
+                    f"Verifique que diga exactamente {expected_name} antes de tomarla o consulte a su familiar."
+                ),
+                "safety_note": "Nombre coincidente pero dosis impresa ilegible; se bloquea confirmación positiva.",
+            }
+        if expected_mg is not None and detected_mg is not None and abs(expected_mg - detected_mg) > 0.5:
+            return {
+                "verdict": "MISMATCH",
+                "detected_medication": detected_label,
+                "confidence": 0.94,
+                "easy_read_message": (
+                    f"¡Alto! Esta caja es {detected_label} ({int(detected_mg)} mg), pero su receta indica "
+                    f"{expected_name} ({int(expected_mg)} mg). No tome esta dosis sin consultar a su médico o familiar."
+                ),
+                "safety_note": (
+                    f"Conflicto de concentración detectado: caja de {int(detected_mg)} mg vs receta de {int(expected_mg)} mg."
+                ),
+            }
         return {
             "verdict": "MATCH",
             "detected_medication": detected_label,
             "confidence": 0.97,
             "easy_read_message": (
-                f"¡Perfecto! Esta sí es tu caja de {expected_name}. "
-                "Toma 1 tableta con un vaso de agua."
+                f"¡Perfecto! Esta sí es su caja de {expected_name}. "
+                "Tome 1 tableta con un vaso de agua."
             ),
-            "safety_note": "Empaque y dosis verificados correctamente antes de la toma.",
+            "safety_note": "Empaque y concentración verificados correctamente antes de la toma.",
         }
 
     if detected_label != "Medicamento no identificado":
@@ -308,13 +521,12 @@ def _rule_based_pill_verification(
             "detected_medication": detected_label,
             "confidence": 0.95,
             "easy_read_message": (
-                f"¡Alto! Esa caja es {detected_label}, pero ahora te toca tomar {expected_name}. "
-                "Déjala a un lado y busca la caja correcta."
+                f"¡Alto! Esa caja es {detected_label}, pero ahora le corresponde tomar {expected_name}. "
+                "Déjela a un lado y busque la caja correcta."
             ),
             "safety_note": f"Se evitó error de toma: caja detectada ({detected_label}) distinta a {expected_name}.",
         }
 
-    # Check if matches any other registered med
     for med in all_meds:
         if normalize_text(med.name).split()[0] in hint:
             return {
@@ -322,9 +534,9 @@ def _rule_based_pill_verification(
                 "detected_medication": med.name,
                 "confidence": 0.85,
                 "easy_read_message": (
-                    f"Esta caja es {med.name}, pero ahora te toca {expected_name}."
+                    f"Esta caja es {med.name}, pero ahora le corresponde {expected_name}."
                 ),
-                "safety_note": "Verificación multimodal preventiva.",
+                "safety_note": "Verificación visual preventiva.",
             }
 
     return {
@@ -332,9 +544,9 @@ def _rule_based_pill_verification(
         "detected_medication": "Imagen poco legible",
         "confidence": 0.65,
         "easy_read_message": (
-            f"No logro leer el nombre en la caja. Acerca la caja de {expected_name} con buena luz o llama a tu familia."
+            f"No logro leer el nombre ni la dosis en la caja. Acerque la caja de {expected_name} con buena luz o avise a su familiar."
         ),
-        "safety_note": "Ante duda visual, se bloquea confirmación positiva.",
+        "safety_note": "Ante duda visual o dosis ilegible, se bloquea la confirmación positiva.",
     }
 
 
@@ -363,16 +575,19 @@ class BedrockService:
                 ]
                 prompt = (
                     "Eres un asistente farmacéutico accesible para adultos mayores en español.\n"
-                    "Analiza el siguiente texto OCR de una receta médica y extrae estrictamente JSON válido.\n"
-                    "IMPORTANTE: Redacta `instructions_easy` y `easy_read_summary` en Lectura Fácil "
-                    "(oraciones cortas, claras, sin tecnicismos).\n"
-                    "Devuelve SOLO un objeto JSON con este esquema:\n"
+                    "Analiza el texto de una receta médica y extrae estrictamente JSON válido.\n"
+                    "REGLAS ESTRICTAS DE INTEGRIDAD:\n"
+                    "- NO inventes médico, especialidad, color de caja ni horarios si NO aparecen en el texto: deja '' o [].\n"
+                    "- Si hay medicamentos o líneas que no pudiste identificar con certeza, inclúyelos en `unrecognized_segments`.\n"
+                    "- Redacta `instructions_easy` y `easy_read_summary` en español claro tratando al paciente de usted.\n"
+                    "Esquema JSON:\n"
                     "{\n"
                     '  "specialty": "string",\n'
                     '  "doctor_name": "string",\n'
                     '  "clinic_name": "string",\n'
-                    '  "issued_date": "YYYY-MM-DD",\n'
+                    '  "issued_date": "string",\n'
                     '  "easy_read_summary": "string",\n'
+                    '  "unrecognized_segments": ["string"],\n'
                     '  "medications": [\n'
                     "    {\n"
                     '      "name": "string",\n'
@@ -383,12 +598,15 @@ class BedrockService:
                     '      "instructions_easy": "string",\n'
                     '      "take_with_food": true,\n'
                     '      "packaging_description": "string",\n'
-                    '      "box_color_hint": "string"\n'
+                    '      "box_color_hint": "string",\n'
+                    '      "as_needed": false,\n'
+                    '      "duration_days": null,\n'
+                    '      "missing_fields": ["string"]\n'
                     "    }\n"
                     "  ]\n"
                     "}\n\n"
-                    f"Medicamentos ya registrados del paciente: {json.dumps(existing_summary, ensure_ascii=False)}\n\n"
-                    f"Texto OCR de la receta:\n{ocr_text}"
+                    f"Medicamentos activos previos: {json.dumps(existing_summary, ensure_ascii=False)}\n\n"
+                    f"Texto de la receta:\n{ocr_text}"
                 )
                 resp = client.converse(
                     modelId=self.settings.bedrock_model_id,
@@ -398,19 +616,19 @@ class BedrockService:
                 text_out = resp["output"]["message"]["content"][0]["text"]
                 parsed = _extract_json_block(text_out)
                 if parsed and isinstance(parsed.get("medications"), list) and parsed["medications"]:
+                    parsed.setdefault("unrecognized_segments", [])
                     parsed["engine"] = f"Amazon Bedrock ({self.settings.bedrock_model_id})"
                     return parsed
             except Exception as exc:
-                # Graceful fallback so demo never fails due to transient model throttling or formatting
                 msg = f"{type(exc).__name__} {exc}".lower()
                 if "throttling" in msg or "too many" in msg or "accessdenied" in msg:
                     _BEDROCK_THROTTLED_UNTIL = time.monotonic() + 60.0
 
         parsed = _rule_based_prescription_parse(ocr_text)
         parsed["engine"] = (
-            "Amazon Bedrock (fallback determinístico)"
+            "Motor local de lectura (respaldo activo)"
             if self.settings.is_aws
-            else "Simulador Local Lectura Fácil (Bedrock-compatible)"
+            else "Simulador local de lectura"
         )
         return parsed
 
@@ -437,14 +655,14 @@ class BedrockService:
                 expected_name = expected_med.name if expected_med else "Medicamento programado"
                 expected_pack = expected_med.packaging_description if expected_med else ""
                 prompt = (
-                    "Eres un verificador de seguridad de medicamentos para un adulto mayor.\n"
-                    f"El medicamento que DEBE tomar ahora es: {expected_name} ({expected_pack}).\n"
-                    f"Texto OCR detectado por Textract en la foto: '{ocr_text}'.\n"
+                    "Eres un verificador de seguridad de medicamentos para un adulto mayor (trato de usted).\n"
+                    f"El medicamento y concentración que DEBE tomar ahora es: {expected_name} ({expected_pack}).\n"
+                    f"Texto OCR detectado en la foto: '{ocr_text}'.\n"
                     "Regla estricta de seguridad:\n"
-                    "- Si ves una pastilla suelta sin caja ni blíster con nombre legible, responde verdict='UNCLEAR_LOOSE_PILL'.\n"
-                    "- Si la caja/empaque coincide claramente con el medicamento esperado, responde verdict='MATCH'.\n"
-                    "- Si la caja/empaque corresponde a OTRO medicamento distinto, responde verdict='MISMATCH'.\n"
-                    "Responde SOLO JSON válido en español claro (Lectura Fácil):\n"
+                    "- Si ves una pastilla suelta sin caja ni nombre legible, O si NO puedes leer la concentración en mg, responde verdict='UNCLEAR_LOOSE_PILL'.\n"
+                    "- Si el nombre coincide PERO la dosis en mg de la caja es distinta a la esperada (ej. 400 mg vs 800 mg), responde verdict='MISMATCH'.\n"
+                    "- Si tanto el medicamento como la dosis en mg coinciden claramente, responde verdict='MATCH'.\n"
+                    "Responde SOLO JSON válido en español claro:\n"
                     '{"verdict":"MATCH|MISMATCH|UNCLEAR_LOOSE_PILL","detected_medication":"string",'
                     '"confidence":0.95,"easy_read_message":"string","safety_note":"string"}'
                 )
@@ -478,9 +696,9 @@ class BedrockService:
             sample_id=sample_id,
         )
         result["engine"] = (
-            "Amazon Bedrock Multimodal (fallback seguro)"
+            "Verificación visual segura (respaldo determinístico)"
             if self.settings.is_aws
-            else "Simulador Local Multimodal (Bedrock-compatible)"
+            else "Simulador visual local"
         )
         result["disclaimer"] = MEDICAL_DISCLAIMER
         return result

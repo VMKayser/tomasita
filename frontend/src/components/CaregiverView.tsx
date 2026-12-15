@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   PhoneCall,
   Plus,
   Printer,
+  RotateCcw,
   Send,
   Settings,
   ShieldAlert,
@@ -21,7 +22,6 @@ import {
   Trash2,
   Upload,
   Volume2,
-  X,
 } from 'lucide-react';
 import type {
   DashboardData,
@@ -29,37 +29,62 @@ import type {
   Medication,
   MedicationAuditItem,
   PatientLanguage,
+  PrescriptionPreviewResponse,
   PrescriptionSampleId,
+  PreviewMedicationDraft,
   RagAskResponse,
 } from '../types';
+import { formatDateTime, formatHumanTime } from '../utils/formatters';
 import { compressImageFileToDataUrl } from '../utils/imageResize';
 import { getBoxSwatchClass } from '../utils/pillColors';
 import { ArchitecturePanel } from './ArchitecturePanel';
+import { CaregiverDialogs } from './CaregiverDialogs';
+import { DoctorSheet } from './DoctorSheet';
 
 type CaregiverTab = 'prescriptions' | 'rag' | 'schedule' | 'history' | 'architecture';
 
 interface CaregiverViewProps {
   dashboard: DashboardData;
+  onPreviewPrescription: (payload: {
+    sample_id?: PrescriptionSampleId;
+    image_base64?: string;
+    filename?: string;
+    manual_text?: string;
+  }) => Promise<PrescriptionPreviewResponse>;
   onAnalyzePrescription: (payload: {
     sample_id?: PrescriptionSampleId;
     image_base64?: string;
     filename?: string;
     manual_text?: string;
+    confirmed_review?: boolean;
+    medications_override?: PreviewMedicationDraft[];
   }) => Promise<void>;
   onCreateMedication: (payload: {
     name: string;
     active_ingredient?: string;
     dosage: string;
-    schedule_times: string[];
-    packaging_description: string;
+    schedule_times?: string[];
+    as_needed?: boolean;
+    packaging_description?: string;
     doctor_name?: string;
     specialty?: string;
     instructions_easy?: string;
     take_with_food?: boolean;
   }) => Promise<void>;
   onDeleteMedication: (medicationId: string) => Promise<void>;
+  onApproveMedication: (
+    medicationId: string,
+    details?: {
+      schedule_times?: string[];
+      packaging_description?: string;
+      doctor_name?: string;
+      specialty?: string;
+      as_needed?: boolean;
+    },
+  ) => Promise<void>;
   onRescheduleDose: (doseId: string, scheduledTime: string) => Promise<void>;
   onConfirmDose: (doseId: string) => Promise<void>;
+  onUndoConfirmDose: (doseId: string) => Promise<void>;
   onTriggerCall: (doseId: string, waitSeconds: number) => Promise<void>;
   onOpenVerifier: (dose: DoseEvent | null) => void;
   onUpdateSettings: (payload: {
@@ -91,7 +116,7 @@ const RX_SAMPLES: {
     specialtyMatch: 'cardiolog',
     doctor: 'Dr. Carlos Mendoza (Losartán + Aspirina)',
     img: '/samples/receta-cardiologia.png',
-    note: 'Tomas 08:00 y 14:00',
+    note: 'Tomas a las 8:00 de la mañana y 2:00 de la tarde',
   },
   {
     id: 'endocrinologia',
@@ -99,7 +124,7 @@ const RX_SAMPLES: {
     specialtyMatch: 'endocrinolog',
     doctor: 'Dra. Elena Vargas (Metformina 850 mg)',
     img: '/samples/receta-endocrinologia.png',
-    note: 'Tomas 08:00 y 20:00',
+    note: 'Tomas a las 8:00 de la mañana y 8:00 de la noche',
   },
   {
     id: 'traumatologia',
@@ -111,38 +136,42 @@ const RX_SAMPLES: {
   },
   {
     id: 'negligencia',
-    title: '4. Prueba Negligencia / Sobredosis (RAG)',
+    title: '4. Receta de alto riesgo (ejemplo para prueba)',
     specialtyMatch: 'urgencias',
-    doctor: 'Dr. Demo Alerta (Ibuprofeno 800 mg c/6h + Diazepam 10 mg)',
+    doctor: 'Ejemplo de dosis alta (Ibuprofeno 800 mg c/6h + Diazepam 10 mg)',
     img: '/samples/receta-riesgo-negligencia.png',
-    note: 'Audita sobredosis 3,200 mg/día y riesgo Beers',
+    note: 'Queda en pausa para revisión de seguridad',
   },
 ];
 
 const TABS: { id: CaregiverTab; label: string }[] = [
-  { id: 'prescriptions', label: 'Recetas y Plan' },
-  { id: 'rag', label: 'Guardián RAG Clínico' },
-  { id: 'schedule', label: 'Tomas y Llamadas' },
-  { id: 'history', label: 'Historial con Fotos' },
-  { id: 'architecture', label: 'Arquitectura AWS' },
+  { id: 'prescriptions', label: 'Recetas y plan' },
+  { id: 'rag', label: 'Revisión de seguridad' },
+  { id: 'schedule', label: 'Tomas y llamadas' },
+  { id: 'history', label: 'Historial y hoja médica' },
+  { id: 'architecture', label: 'Arquitectura técnica (AWS)' },
 ];
 
-const RAG_QUICK_QUESTIONS = [
+const QUICK_QUESTIONS = [
+  'Mi mamá se olvidó la pastilla de la presión en la mañana, ¿se la doy ahora?',
   '¿Para qué sirve cada medicina del plan?',
-  '¿Hay alguna sobredosis o posible negligencia en estas recetas?',
   '¿Por qué son riesgosos el Ibuprofeno o el Diazepam a los 74 años?',
 ];
 
-function statusLabel(status: DoseEvent['status']): { text: string; badgeClass: string } {
+function doseStatusLabel(status: DoseEvent['status']): { text: string; badgeClass: string } {
   switch (status) {
     case 'CONFIRMED':
       return { text: '✔ Confirmada', badgeClass: 'badge-ok' };
     case 'RINGING':
       return { text: '📞 Llamando al paciente', badgeClass: 'badge-warn' };
     case 'ESCALATED':
-      return { text: '⚠ Sin respuesta — SNS enviado', badgeClass: 'badge-danger' };
+      return { text: '⚠ Sin respuesta — familia avisada', badgeClass: 'badge-danger' };
     case 'HELP_REQUESTED':
-      return { text: '🆘 Pidió ayuda — SNS enviado', badgeClass: 'badge-danger' };
+      return { text: '🆘 Pidió ayuda — familia avisada', badgeClass: 'badge-danger' };
+    case 'ON_HOLD':
+      return { text: '⏸ En pausa: falta aprobación', badgeClass: 'badge-danger' };
+    case 'AS_NEEDED':
+      return { text: 'Solo si hay dolor', badgeClass: '' };
     default:
       return { text: 'Programada', badgeClass: '' };
   }
@@ -150,11 +179,14 @@ function statusLabel(status: DoseEvent['status']): { text: string; badgeClass: s
 
 export const CaregiverView: React.FC<CaregiverViewProps> = ({
   dashboard,
+  onPreviewPrescription,
   onAnalyzePrescription,
   onCreateMedication,
   onDeleteMedication,
+  onApproveMedication,
   onRescheduleDose,
   onConfirmDose,
+  onUndoConfirmDose,
   onTriggerCall,
   onOpenVerifier,
   onUpdateSettings,
@@ -167,6 +199,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
   const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
   const addMedDialogRef = useRef<HTMLDialogElement | null>(null);
   const deleteMedDialogRef = useRef<HTMLDialogElement | null>(null);
+  const reviewRxDialogRef = useRef<HTMLDialogElement | null>(null);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<Record<CaregiverTab, HTMLButtonElement | null>>({
     prescriptions: null,
@@ -195,31 +228,26 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
   const [waitSeconds, setWaitSeconds] = useState<number>(dashboard.patient.demo_wait_seconds || 25);
   const [manualText, setManualText] = useState('');
   const [previewUrl, setPreviewUrl] = useState<string>('/samples/receta-cardiologia.png');
-  const [previewCaption, setPreviewCaption] = useState<string>('Muestra sintética de Cardiología');
+  const [previewCaption, setPreviewCaption] = useState<string>('Receta de ejemplo: Cardiología');
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [timeDrafts, setTimeDrafts] = useState<Record<string, string>>({});
   const [pendingDeleteMed, setPendingDeleteMed] = useState<Medication | null>(null);
   const [ragQuestion, setRagQuestion] = useState('');
   const [ragHistory, setRagHistory] = useState<RagAskResponse[]>([]);
 
-  // Settings form state (synced only when opening dialog so background polling never overwrites edits)
-  const [patientName, setPatientName] = useState(dashboard.patient.patient_name);
-  const [caregiverName, setCaregiverName] = useState(dashboard.patient.caregiver_name);
-  const [caregiverEmail, setCaregiverEmail] = useState(dashboard.patient.caregiver_email);
-  const [caregiverPhone, setCaregiverPhone] = useState(dashboard.patient.caregiver_phone);
-  const [patientLanguage, setPatientLanguage] = useState<PatientLanguage>(
-    dashboard.patient.patient_language || 'es',
-  );
+  // Campos inline para completar datos faltantes al aprobar un medicamento retenido
+  const [holdTimeDrafts, setHoldTimeDrafts] = useState<Record<string, string>>({});
+  const [holdBoxDrafts, setHoldBoxDrafts] = useState<Record<string, string>>({});
+  const [holdErrors, setHoldErrors] = useState<Record<string, string>>({});
 
-  // Manual medication form state
-  const [newMedName, setNewMedName] = useState('');
-  const [newMedDosage, setNewMedDosage] = useState('1 tableta');
-  const [newMedTimes, setNewMedTimes] = useState('09:00');
-  const [newMedPackaging, setNewMedPackaging] = useState('Caja azul y blanca');
-  const [newMedDoctor, setNewMedDoctor] = useState('Dr. Tratante');
-  const [newMedSpecialty, setNewMedSpecialty] = useState('Medicina General');
-  const [newMedInstructions, setNewMedInstructions] = useState('');
-  const [newMedFood, setNewMedFood] = useState(true);
+  // Revisión previa antes de guardar receta pegada o subida
+  const [rxPreview, setRxPreview] = useState<PrescriptionPreviewResponse | null>(null);
+  const [pendingRxSource, setPendingRxSource] = useState<{
+    sample_id?: PrescriptionSampleId;
+    image_base64?: string;
+    filename?: string;
+    manual_text?: string;
+  } | null>(null);
 
   useEffect(() => {
     setWaitSeconds(dashboard.patient.demo_wait_seconds || 25);
@@ -238,10 +266,15 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
     const clean1 = setupReset(settingsDialogRef.current);
     const clean2 = setupReset(addMedDialogRef.current);
     const clean3 = setupReset(deleteMedDialogRef.current, () => setPendingDeleteMed(null));
+    const clean4 = setupReset(reviewRxDialogRef.current, () => {
+      setRxPreview(null);
+      setPendingRxSource(null);
+    });
     return () => {
       clean1?.();
       clean2?.();
       clean3?.();
+      clean4?.();
     };
   }, []);
 
@@ -253,14 +286,16 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
     });
   };
 
-  const openSettingsDialog = () => {
-    setPatientName(dashboard.patient.patient_name);
-    setCaregiverName(dashboard.patient.caregiver_name);
-    setCaregiverEmail(dashboard.patient.caregiver_email);
-    setCaregiverPhone(dashboard.patient.caregiver_phone);
-    setWaitSeconds(dashboard.patient.demo_wait_seconds || 25);
-    setPatientLanguage(dashboard.patient.patient_language || 'es');
-    settingsDialogRef.current?.showModal();
+  const openPrescriptionPreview = async (payload: {
+    sample_id?: PrescriptionSampleId;
+    image_base64?: string;
+    filename?: string;
+    manual_text?: string;
+  }) => {
+    const preview = await onPreviewPrescription(payload);
+    setPendingRxSource(payload);
+    setRxPreview(preview);
+    reviewRxDialogRef.current?.showModal();
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -272,7 +307,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
       const compressedDataUrl = await compressImageFileToDataUrl(file, 1280, 0.85);
       setPreviewUrl(compressedDataUrl);
       setPreviewCaption(`Receta subida: ${file.name}`);
-      await onAnalyzePrescription({
+      await openPrescriptionPreview({
         image_base64: compressedDataUrl,
         filename: file.name,
       });
@@ -283,45 +318,59 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
 
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualText.trim()) return;
-    await onAnalyzePrescription({ manual_text: manualText.trim() });
+    const clean = manualText.trim();
+    if (!clean) return;
+    await openPrescriptionPreview({ manual_text: clean });
     setManualText('');
   };
 
-  const handleSaveSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await onUpdateSettings({
-      patient_name: patientName,
-      caregiver_name: caregiverName,
-      caregiver_email: caregiverEmail,
-      caregiver_phone: caregiverPhone,
-      demo_wait_seconds: waitSeconds,
-      patient_language: patientLanguage,
+  const handleConfirmPreview = async (
+    medsOverride: PreviewMedicationDraft[],
+    doctorOverride: string,
+  ) => {
+    if (!pendingRxSource) return;
+    const enriched = medsOverride.map((m) => ({
+      ...m,
+      doctor_name: doctorOverride || m.doctor_name || '',
+    }));
+    await onAnalyzePrescription({
+      ...pendingRxSource,
+      confirmed_review: true,
+      medications_override: enriched,
     });
-    settingsDialogRef.current?.close();
   };
 
-  const handleCreateMedSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newMedName.trim()) return;
-    const times = newMedTimes
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    await onCreateMedication({
-      name: newMedName.trim(),
-      active_ingredient: newMedName.trim(),
-      dosage: newMedDosage.trim() || '1 tableta',
-      schedule_times: times.length > 0 ? times : ['09:00'],
-      packaging_description: newMedPackaging.trim() || 'Caja original',
-      doctor_name: newMedDoctor.trim() || 'Médico Tratante',
-      specialty: newMedSpecialty.trim() || 'Medicina General',
-      instructions_easy: newMedInstructions.trim(),
-      take_with_food: newMedFood,
+  const handleApproveHeldMed = async (med: Medication) => {
+    const needsTime =
+      !med.as_needed &&
+      (med.missing_fields?.includes('horario exacto') || med.schedule_times.length === 0);
+    const needsBox =
+      med.missing_fields?.includes('empaque o color de caja') ||
+      med.packaging_description.startsWith('Sin indicar');
+
+    const typedTime = (holdTimeDrafts[med.medication_id] || '').trim();
+    const typedBox = (holdBoxDrafts[med.medication_id] || '').trim();
+
+    if (needsTime && !typedTime) {
+      setHoldErrors((prev) => ({
+        ...prev,
+        [med.medication_id]: 'Elija primero el horario en el selector de hora antes de aprobar.',
+      }));
+      return;
+    }
+    if (needsBox && !typedBox) {
+      setHoldErrors((prev) => ({
+        ...prev,
+        [med.medication_id]: 'Indique el color o descripción de la caja antes de aprobar.',
+      }));
+      return;
+    }
+
+    setHoldErrors((prev) => ({ ...prev, [med.medication_id]: '' }));
+    await onApproveMedication(med.medication_id, {
+      ...(typedTime ? { schedule_times: [typedTime] } : {}),
+      ...(typedBox ? { packaging_description: typedBox } : {}),
     });
-    setNewMedName('');
-    setNewMedInstructions('');
-    addMedDialogRef.current?.close();
   };
 
   const openDeleteConfirm = (med: Medication) => {
@@ -351,8 +400,22 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
   };
 
   const clinicalAudit = dashboard.clinical_audit;
-  const auditByMedId = new Map<string, MedicationAuditItem>(
-    (clinicalAudit?.medication_audits || []).map((item) => [item.medication_id, item]),
+  const auditByMedId = useMemo(
+    () =>
+      new Map<string, MedicationAuditItem>(
+        (clinicalAudit?.medication_audits || []).map((item) => [item.medication_id, item]),
+      ),
+    [clinicalAudit],
+  );
+
+  // Orden cronológico consistente (más reciente arriba)
+  const orderedPrescriptions = useMemo(
+    () => [...dashboard.prescriptions].sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '')),
+    [dashboard.prescriptions],
+  );
+  const orderedVerifications = useMemo(
+    () => [...dashboard.verifications].sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '')),
+    [dashboard.verifications],
   );
 
   const handleRunRagQuery = async (questionText: string) => {
@@ -363,36 +426,35 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
     setRagHistory((prev) => [res, ...prev.slice(0, 4)]);
   };
 
+  // Un solo conteo de alertas, compartido en KPI, cinta superior, pestaña, revisión y reporte
   const totalAlertsCount =
-    (clinicalAudit?.critical_count || 0) +
-    (clinicalAudit?.high_count || 0) +
-    dashboard.interaction_alerts.length;
+    dashboard.summary.total_safety_alerts ??
+    ((clinicalAudit?.findings.length || 0) + dashboard.interaction_alerts.length);
+  const criticalCount = clinicalAudit?.critical_count || 0;
+  const safetyScore = clinicalAudit?.safety_score ?? 100;
+  // Nunca verde si hay alertas o si el puntaje bajó de 85
+  const scoreTone =
+    criticalCount > 0 || safetyScore < 60
+      ? 'danger'
+      : totalAlertsCount > 0 || safetyScore < 85
+        ? 'warn'
+        : 'ok';
 
+  const pendingMeds = dashboard.medications.filter((m) => m.review_status === 'PENDING_REVIEW');
   const hasUrgentSummary =
-    dashboard.summary.unread_caregiver_alerts > 0 ||
-    (clinicalAudit?.critical_count || 0) > 0 ||
-    dashboard.interaction_alerts.length > 0;
+    dashboard.summary.unread_caregiver_alerts > 0 || totalAlertsCount > 0;
 
   return (
     <div className="stack-md">
-      {/* Print-only Clinical Report Header */}
-      <div className="print-only">
-        <h1>Tomasita — Reporte Médico Consolidado del Paciente</h1>
-        <p>
-          <strong>Paciente:</strong> {dashboard.patient.patient_name} | <strong>Cuidador:</strong>{' '}
-          {dashboard.patient.caregiver_name} | <strong>Fecha:</strong> {new Date().toLocaleDateString('es-MX')}
-        </p>
-      </div>
-
-      {/* Header Row */}
-      <div className="page-title-row">
+      {/* Título único del panel del cuidador */}
+      <div className="page-title-row no-print">
         <div>
           <h1 id="main-content" tabIndex={-1} className="page-h1">
-            Panel Familiar y Gestión de Recetas
+            Panel del cuidador
           </h1>
           <p className="field-hint" style={{ margin: '0.3rem 0 0' }}>
             Paciente: <strong>{dashboard.patient.patient_name}</strong> ({dashboard.patient.patient_age_label}) ·
-            Cuidador: <strong>{dashboard.patient.caregiver_name}</strong>
+            Familiar a cargo: <strong>{dashboard.patient.caregiver_name}</strong>
           </p>
         </div>
 
@@ -407,9 +469,23 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
             <span>Agregar medicamento</span>
           </button>
 
-          <button type="button" className="btn" onClick={openSettingsDialog}>
+          <button type="button" className="btn" onClick={() => settingsDialogRef.current?.showModal()}>
             <Settings size={18} aria-hidden="true" />
-            <span>Configurar alertas</span>
+            <span>Configurar avisos</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setActiveTab('history');
+              window.requestAnimationFrame(() => {
+                document.getElementById('doctor-sheet-section')?.scrollIntoView({ behavior: 'smooth' });
+              });
+            }}
+          >
+            <Printer size={18} aria-hidden="true" />
+            <span>Hoja para el médico</span>
           </button>
 
           <button
@@ -424,8 +500,8 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
         </div>
       </div>
 
-      {/* Interactive KPI Cards (Click jumps directly to relevant tab) */}
-      <section className="kpi-grid" aria-label="Resumen clínico del día">
+      {/* Indicadores principales del día */}
+      <section className="kpi-grid no-print" aria-label="Resumen del día">
         <button
           type="button"
           className="kpi-card kpi-card-btn"
@@ -440,27 +516,19 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
           </div>
         </button>
 
-        <button
-          type="button"
-          className="kpi-card kpi-card-btn"
-          onClick={() => navigateToTab('rag')}
-        >
+        <button type="button" className="kpi-card kpi-card-btn" onClick={() => navigateToTab('rag')}>
           <span
             className={`kpi-icon ${
-              (clinicalAudit?.critical_count || 0) > 0
-                ? 'kpi-icon-danger'
-                : totalAlertsCount > 0
-                  ? 'kpi-icon-warn'
-                  : 'kpi-icon-ok'
+              scoreTone === 'danger' ? 'kpi-icon-danger' : scoreTone === 'warn' ? 'kpi-icon-warn' : 'kpi-icon-ok'
             }`}
             aria-hidden="true"
           >
-            <ShieldCheck size={22} />
+            {scoreTone === 'ok' ? <ShieldCheck size={22} /> : <ShieldAlert size={22} />}
           </span>
           <div>
-            <span className="kpi-value">{clinicalAudit ? `${clinicalAudit.safety_score}/100` : '100/100'}</span>
+            <span className="kpi-value">{safetyScore}/100</span>
             <span className="kpi-label">
-              Seguridad RAG {totalAlertsCount > 0 ? `(${totalAlertsCount} alertas)` : '✓'}
+              Seguridad {totalAlertsCount > 0 ? `(${totalAlertsCount} alerta${totalAlertsCount === 1 ? '' : 's'})` : '✓'}
             </span>
           </div>
         </button>
@@ -496,13 +564,109 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
         </button>
       </section>
 
-      {/* Compact Executive Alert Strip (keeps tabs above the fold) */}
+      {/* Medicamentos en pausa: requieren revisión o datos antes de programar llamadas */}
+      {pendingMeds.length > 0 && (
+        <section className="card stack-sm pending-review-card no-print" aria-labelledby="pending-review-heading">
+          <h2 id="pending-review-heading" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <ShieldAlert size={22} aria-hidden="true" />
+            <span>
+              {pendingMeds.length === 1
+                ? '1 medicamento en pausa: necesita su revisión'
+                : `${pendingMeds.length} medicamentos en pausa: necesitan su revisión`}
+            </span>
+          </h2>
+          <p className="field-hint" style={{ margin: 0 }}>
+            No se programan horarios ni se llama a {dashboard.patient.patient_name.split('(')[0].trim()} para tomarlos
+            hasta que usted los revise y apruebe. Consulte con el médico si hay riesgos graves.
+          </p>
+          <ul className="pending-review-list">
+            {pendingMeds.map((med) => {
+              const needsTime =
+                !med.as_needed &&
+                (med.missing_fields?.includes('horario exacto') || med.schedule_times.length === 0);
+              const needsBox =
+                med.missing_fields?.includes('empaque o color de caja') ||
+                med.packaging_description.startsWith('Sin indicar');
+              return (
+                <li key={med.medication_id} className="pending-review-item">
+                  <div className="stack-sm" style={{ gap: '0.35rem', flex: 1, minInlineSize: '15rem' }}>
+                    <strong>{med.name}</strong>
+                    <ul className="field-hint" style={{ margin: 0, paddingInlineStart: '1.1rem' }}>
+                      {(med.review_reasons || []).map((reason) => (
+                        <li key={reason}>{reason}</li>
+                      ))}
+                    </ul>
+                    {(needsTime || needsBox) && (
+                      <div className="row-wrap no-print" style={{ marginTop: '0.25rem' }}>
+                        {needsTime && (
+                          <label className="row-wrap" style={{ gap: '0.35rem' }}>
+                            <span className="field-hint">Horario:</span>
+                            <input
+                              type="time"
+                              className="field-input"
+                              style={{ width: 'auto' }}
+                              value={holdTimeDrafts[med.medication_id] || ''}
+                              onChange={(e) =>
+                                setHoldTimeDrafts((prev) => ({ ...prev, [med.medication_id]: e.target.value }))
+                              }
+                            />
+                          </label>
+                        )}
+                        {needsBox && (
+                          <label className="row-wrap" style={{ gap: '0.35rem' }}>
+                            <span className="field-hint">Caja:</span>
+                            <input
+                              type="text"
+                              className="field-input"
+                              style={{ width: 'auto', minInlineSize: '12rem' }}
+                              placeholder="Color o descripción"
+                              value={holdBoxDrafts[med.medication_id] || ''}
+                              onChange={(e) =>
+                                setHoldBoxDrafts((prev) => ({ ...prev, [med.medication_id]: e.target.value }))
+                              }
+                            />
+                          </label>
+                        )}
+                      </div>
+                    )}
+                    {holdErrors[med.medication_id] && (
+                      <p className="field-error" role="alert">
+                        {holdErrors[med.medication_id]}
+                      </p>
+                    )}
+                  </div>
+                  <div className="row-wrap no-print">
+                    <button
+                      type="button"
+                      className="btn btn-compact"
+                      disabled={busy}
+                      onClick={() => openDeleteConfirm(med)}
+                    >
+                      <Trash2 size={16} aria-hidden="true" />
+                      <span>No darlo (suspender)</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-compact"
+                      disabled={busy}
+                      onClick={() => void handleApproveHeldMed(med)}
+                    >
+                      <CheckCircle2 size={16} aria-hidden="true" />
+                      <span>Aprobar y programar</span>
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {/* Resumen prioritario de alertas */}
       {hasUrgentSummary && (
         <div
-          className={`alert-strip ${
-            dashboard.summary.unread_caregiver_alerts > 0 || (clinicalAudit?.critical_count || 0) > 0
-              ? 'alert-strip-danger'
-              : ''
+          className={`alert-strip no-print ${
+            dashboard.summary.unread_caregiver_alerts > 0 || criticalCount > 0 ? 'alert-strip-danger' : ''
           }`}
           role="region"
           aria-label="Resumen prioritario de alertas"
@@ -511,16 +675,17 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
             <ShieldAlert size={22} aria-hidden="true" style={{ flexShrink: 0 }} />
             <div>
               <strong>
-                {(clinicalAudit?.critical_count || 0) > 0
-                  ? `${clinicalAudit?.critical_count} alerta(s) crítica(s) de sobredosis o seguridad geriátrica`
-                  : `${dashboard.interaction_alerts.length} cruce(s) entre médicos detectado(s)`}
+                {totalAlertsCount > 0
+                  ? `${totalAlertsCount} alerta${totalAlertsCount === 1 ? '' : 's'} de seguridad` +
+                    (criticalCount > 0 ? ` (${criticalCount} grave${criticalCount === 1 ? '' : 's'})` : '')
+                  : 'Avisos pendientes de atender'}
                 {dashboard.summary.unread_caregiver_alerts > 0
-                  ? ` · ${dashboard.summary.unread_caregiver_alerts} aviso(s) SNS al cuidador`
+                  ? ` · ${dashboard.summary.unread_caregiver_alerts} aviso(s) urgente(s)`
                   : ''}
               </strong>
-              <div className="field-hint" style={{ color: 'inherit', opacity: 0.92 }}>
-                {clinicalAudit?.critical_count
-                  ? clinicalAudit.findings.find((f) => f.severity === 'CRITICAL')?.title
+              <div className="field-hint" style={{ color: 'inherit', opacity: 0.94 }}>
+                {criticalCount > 0
+                  ? clinicalAudit?.findings.find((f) => f.severity === 'CRITICAL')?.title
                   : dashboard.caregiver_alerts.find((a) => !a.acknowledged)?.title ||
                     dashboard.interaction_alerts[0]?.title}
               </div>
@@ -528,14 +693,10 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
           </div>
 
           <div className="row-wrap no-print">
-            {((clinicalAudit?.critical_count || 0) > 0 || dashboard.interaction_alerts.length > 0) && (
-              <button
-                type="button"
-                className="btn btn-danger btn-compact"
-                onClick={() => navigateToTab('rag')}
-              >
+            {totalAlertsCount > 0 && (
+              <button type="button" className="btn btn-danger btn-compact" onClick={() => navigateToTab('rag')}>
                 <BookOpenCheck size={16} aria-hidden="true" />
-                <span>Abrir Guardián RAG →</span>
+                <span>Ver revisión de seguridad</span>
               </button>
             )}
             {dashboard.summary.unread_caregiver_alerts > 0 && (
@@ -553,15 +714,13 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
         </div>
       )}
 
-      {/* Critical Unread SNS Caregiver Banner Details */}
+      {/* Avisos urgentes al familiar */}
       {dashboard.summary.unread_caregiver_alerts > 0 && (
-        <section className="card stack-sm" aria-labelledby="sns-alerts-heading">
-          <div className="page-title-row">
-            <h2 id="sns-alerts-heading" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Bell size={20} aria-hidden="true" />
-              <span>Avisos Activos al Cuidador (Amazon SNS)</span>
-            </h2>
-          </div>
+        <section className="card stack-sm no-print" aria-labelledby="caregiver-alerts-heading">
+          <h2 id="caregiver-alerts-heading" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Bell size={20} aria-hidden="true" />
+            <span>Avisos urgentes para el familiar</span>
+          </h2>
           {dashboard.caregiver_alerts
             .filter((a) => !a.acknowledged)
             .map((alert) => (
@@ -569,7 +728,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                 <AlertTriangle size={20} aria-hidden="true" style={{ flexShrink: 0 }} />
                 <div className="stack-sm" style={{ flex: 1 }}>
                   <strong>
-                    [{alert.alert_type === 'HELP_REQUESTED' ? 'SOS Paciente' : 'Toma sin confirmar'}] {alert.title}
+                    [{alert.alert_type === 'HELP_REQUESTED' ? 'Solicitud de ayuda' : 'Toma sin confirmar'}] {alert.title}
                   </strong>
                   <p style={{ margin: 0 }}>{alert.message}</p>
                 </div>
@@ -578,33 +737,33 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
         </section>
       )}
 
-      {/* Quick Start Card when empty */}
+      {/* Inicio rápido cuando está vacío */}
       {dashboard.prescriptions.length === 0 && dashboard.medications.length === 0 && (
         <section className="card stack-sm no-print" aria-label="Inicio rápido de demostración">
           <div className="page-title-row" style={{ alignItems: 'center' }}>
             <div className="stack-sm">
-              <h2 style={{ margin: 0 }}>Empieza en 1 clic</h2>
+              <h2 style={{ margin: 0 }}>Empiece con un ejemplo listo</h2>
               <p className="field-hint easy-read-copy" style={{ margin: 0 }}>
-                Carga el escenario inicial (Cardiología, Endocrinología, 1 toma confirmada y 2 fotos verificadas) o
-                prueba una receta de riesgo para ver al Guardián Clínico RAG en acción.
+                Cargue un tratamiento completo de demostración (Cardiología, Endocrinología, 1 toma confirmada y fotos
+                revisadas).
               </p>
             </div>
             <button type="button" className="btn btn-primary" onClick={() => void onLoadScenario()} disabled={busy}>
               <Sparkles size={18} aria-hidden="true" />
-              <span>Cargar escenario completo</span>
+              <span>Cargar ejemplo completo</span>
             </button>
           </div>
         </section>
       )}
 
-      {/* Accessible Tabs */}
+      {/* Pestañas */}
       <div>
         <div
           ref={tabListRef}
           role="tablist"
-          aria-label="Secciones del panel cuidador"
-          className="tab-list"
-          style={{ scrollMarginTop: '5.5rem' }}
+          aria-label="Secciones del panel del cuidador"
+          className="tab-list no-print"
+          style={{ scrollMarginTop: '5rem' }}
         >
           {TABS.map((tab, idx) => {
             const isSelected = activeTab === tab.id;
@@ -631,7 +790,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                 {tab.id === 'architecture' && <Activity size={18} aria-hidden="true" />}
                 <span>{tab.label}</span>
                 {tab.id === 'rag' && totalAlertsCount > 0 && (
-                  <span className={`badge ${(clinicalAudit?.critical_count || 0) > 0 ? 'badge-danger' : 'badge-warn'}`}>
+                  <span className={`badge ${criticalCount > 0 ? 'badge-danger' : 'badge-warn'}`}>
                     {totalAlertsCount}
                   </span>
                 )}
@@ -643,13 +802,13 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
           })}
         </div>
 
-        {/* TAB 1: Prescriptions & Consolidated Medication Plan */}
+        {/* PESTAÑA 1: Recetas y Plan Consolidado */}
         <div
           id="panel-prescriptions"
           role="tabpanel"
           aria-labelledby="tab-prescriptions"
           hidden={activeTab !== 'prescriptions'}
-          className="stack-md"
+          className="stack-md no-print"
           style={{ marginTop: '1.1rem' }}
         >
           <div className="grid-2 no-print">
@@ -661,7 +820,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                 </h2>
                 <label htmlFor="prescription-file-input" className="btn btn-primary btn-compact">
                   <Upload size={17} aria-hidden="true" />
-                  <span>{uploadingPhoto ? 'Subiendo...' : 'Subir foto real'}</span>
+                  <span>{uploadingPhoto ? 'Leyendo...' : 'Subir foto real'}</span>
                 </label>
                 <input
                   id="prescription-file-input"
@@ -674,7 +833,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
 
               <div className="stack-sm">
                 {RX_SAMPLES.map((sample) => {
-                  const isLoaded = dashboard.prescriptions.some((rx) =>
+                  const isLoaded = orderedPrescriptions.some((rx) =>
                     rx.specialty.toLowerCase().includes(sample.specialtyMatch),
                   );
                   return (
@@ -731,34 +890,30 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                     id="manual-rx-text"
                     rows={2}
                     className="field-input"
-                    placeholder="Ej: Omeprazol 20 mg, tomar 1 cápsula en ayunas 07:30 AM"
+                    placeholder="Ej: Enalapril 10 mg cada 12 horas por 30 días. Omeprazol 20 mg en ayunas"
                     value={manualText}
                     onChange={(e) => setManualText(e.target.value)}
                   />
-                  <button type="submit" className="btn" disabled={busy || !manualText.trim()}>
-                    Analizar texto con Bedrock y RAG
+                  <button type="submit" className="btn btn-primary" disabled={busy || !manualText.trim()}>
+                    Revisar receta antes de guardar
                   </button>
                 </form>
               </details>
             </section>
 
-            <section className="card stack-sm" aria-label="Visor de recetas almacenadas">
+            <section className="card stack-sm" aria-label="Visor de recetas guardadas">
               <div className="page-title-row" style={{ alignItems: 'center' }}>
                 <h2 style={{ margin: 0 }}>Visor de documento</h2>
                 <span className="field-hint">{previewCaption}</span>
               </div>
               <div className="rx-preview-frame">
-                <img
-                  src={previewUrl}
-                  alt="Vista previa de la receta médica seleccionada"
-                  decoding="async"
-                />
+                <img src={previewUrl} alt="Vista previa de la receta seleccionada" decoding="async" />
               </div>
-              {dashboard.prescriptions.length > 0 && (
+              {orderedPrescriptions.length > 0 && (
                 <div className="stack-sm">
-                  <strong>Recetas guardadas en historial ({dashboard.prescriptions.length}):</strong>
+                  <strong>Recetas guardadas ({orderedPrescriptions.length}):</strong>
                   <div className="stack-sm">
-                    {dashboard.prescriptions.map((rx) => (
+                    {orderedPrescriptions.map((rx) => (
                       <button
                         key={rx.prescription_id}
                         type="button"
@@ -767,7 +922,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                         onClick={() => {
                           if (rx.image_url) {
                             setPreviewUrl(rx.image_url);
-                            setPreviewCaption(`${rx.specialty} — ${rx.doctor_name}`);
+                            setPreviewCaption(`${rx.specialty || 'Receta'} — ${rx.doctor_name}`);
                           }
                         }}
                       >
@@ -788,9 +943,11 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                           )}
                           <div>
                             <strong>
-                              {rx.specialty} ({rx.doctor_name})
+                              {rx.specialty || 'Receta'} ({rx.doctor_name})
                             </strong>
-                            <div className="field-hint">{rx.easy_read_summary}</div>
+                            <div className="field-hint">
+                              {formatDateTime(rx.created_at)} · {rx.easy_read_summary}
+                            </div>
                           </div>
                         </div>
                       </button>
@@ -804,16 +961,12 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
           <section className="card stack-md" aria-labelledby="meds-table-heading">
             <div className="page-title-row" style={{ alignItems: 'center' }}>
               <h2 id="meds-table-heading" style={{ margin: 0 }}>
-                Plan Consolidado de Medicamentos ({dashboard.medications.length})
+                Plan consolidado de medicamentos ({dashboard.medications.length})
               </h2>
               <div className="row-wrap no-print">
-                <button
-                  type="button"
-                  className="btn btn-compact"
-                  onClick={() => navigateToTab('rag')}
-                >
+                <button type="button" className="btn btn-compact" onClick={() => navigateToTab('rag')}>
                   <BookOpenCheck size={16} aria-hidden="true" />
-                  <span>Ver auditoría RAG</span>
+                  <span>Ver revisión de seguridad</span>
                 </button>
                 <button
                   type="button"
@@ -829,19 +982,24 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
 
             {dashboard.medications.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
-                Aún no hay medicamentos activos. Selecciona una receta o agrega uno manualmente.
+                Aún no hay medicamentos activos. Cargue una receta o agregue uno manualmente.
               </p>
             ) : (
-              <div className="table-scroll">
+              <div
+                tabIndex={0}
+                role="region"
+                aria-labelledby="meds-table-heading"
+                className="table-scroll"
+              >
                 <table className="med-table">
-                  <caption>Lista unificada de medicamentos en Lectura Fácil y validación RAG</caption>
+                  <caption>Lista unificada de medicamentos en lenguaje claro y estado de seguridad</caption>
                   <thead>
                     <tr>
                       <th scope="col">Medicamento y empaque</th>
-                      <th scope="col">¿Para qué sirve? y Validación RAG</th>
+                      <th scope="col">Para qué sirve y seguridad</th>
                       <th scope="col">Médico / Especialidad</th>
                       <th scope="col">Horarios</th>
-                      <th scope="col">Instrucción diaria</th>
+                      <th scope="col">Cómo tomar</th>
                       <th scope="col" className="no-print">
                         Acción
                       </th>
@@ -850,17 +1008,30 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                   <tbody>
                     {dashboard.medications.map((med) => {
                       const medAudit = auditByMedId.get(med.medication_id);
+                      const humanSchedules = med.as_needed
+                        ? ['Solo si hay dolor (a demanda)']
+                        : med.schedule_times.map((t) => formatHumanTime(t));
                       return (
                         <tr key={med.medication_id}>
-                          <td>
+                          <th scope="row">
                             <strong>{med.name}</strong>
+                            {med.duration_days ? (
+                              <div className="field-hint" style={{ marginTop: '0.2rem' }}>
+                                Durante {med.duration_days} días
+                              </div>
+                            ) : null}
+                            {med.review_status === 'PENDING_REVIEW' && (
+                              <div style={{ marginTop: '0.35rem' }}>
+                                <span className="badge badge-danger">⏸ En pausa: falta su aprobación</span>
+                              </div>
+                            )}
                             <div style={{ marginTop: '0.35rem' }}>
                               <span className={`pill-box-emblem ${getBoxSwatchClass(med.packaging_description)}`}>
                                 <span className="pill-dot" aria-hidden="true" />
                                 <span>{med.packaging_description}</span>
                               </span>
                             </div>
-                          </td>
+                          </th>
                           <td>
                             {medAudit ? (
                               <div className="stack-sm" style={{ gap: '0.35rem' }}>
@@ -874,26 +1045,26 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                                   }`}
                                 >
                                   {medAudit.validation_status === 'NEGLIGENCE_ALERT'
-                                    ? '🛑 Riesgo sobredosis / Beers'
+                                    ? '🛑 Dosis de riesgo — consultar al médico'
                                     : medAudit.validation_status === 'CAUTION'
-                                      ? '⚠ Precaución geriátrica'
-                                      : '✔ Uso y dosis válidos'}
+                                      ? '⚠ Precaución en mayores'
+                                      : '✔ Dosis habitual válida'}
                                 </span>
                                 <span className="easy-read-copy">{medAudit.purpose_easy_read}</span>
-                                <span className="field-hint">
-                                  [{medAudit.citation_id}] {medAudit.therapeutic_class}
-                                </span>
+                                <span className="field-hint">{medAudit.therapeutic_class}</span>
                               </div>
                             ) : (
-                              <span className="field-hint">Evaluando con base clínica...</span>
+                              <span className="field-hint">Evaluando con base médica...</span>
                             )}
                           </td>
                           <td>
-                            <strong>{med.specialty}</strong>
-                            <div className="field-hint">{med.doctor_name}</div>
+                            <strong>{med.specialty || 'Sin indicar'}</strong>
+                            <div className="field-hint">{med.doctor_name || 'Sin indicar'}</div>
                           </td>
                           <td>
-                            <span className="badge">{med.schedule_times.join(', ')}</span>
+                            <span className="badge">
+                              {humanSchedules.length ? humanSchedules.join(' · ') : 'Pendiente de horario'}
+                            </span>
                             <div className="field-hint" style={{ marginTop: '0.25rem' }}>
                               {med.frequency_label}
                             </div>
@@ -921,49 +1092,46 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
           </section>
         </div>
 
-        {/* TAB 2: Clinical RAG Guardian (Purpose, Interactions & Negligence Prevention) */}
+        {/* PESTAÑA 2: Revisión de seguridad (cero jerga AWS) */}
         <div
           id="panel-rag"
           role="tabpanel"
           aria-labelledby="tab-rag"
           hidden={activeTab !== 'rag'}
-          className="stack-md"
+          className="stack-md no-print"
           style={{ marginTop: '1.1rem' }}
         >
           <section className="card stack-md" aria-labelledby="rag-overview-heading">
             <div className="page-title-row">
               <div>
                 <h2 id="rag-overview-heading" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <ShieldCheck size={24} aria-hidden="true" />
-                  <span>Guardián Clínico RAG: ¿Para qué sirve y es seguro?</span>
+                  {scoreTone === 'ok' ? (
+                    <ShieldCheck size={24} aria-hidden="true" />
+                  ) : (
+                    <ShieldAlert size={24} aria-hidden="true" />
+                  )}
+                  <span>Revisión de seguridad: ¿Para qué sirve cada medicina y hay riesgos?</span>
                 </h2>
                 <p className="field-hint easy-read-copy" style={{ margin: '0.35rem 0 0' }}>
-                  {clinicalAudit?.overall_summary || 'Analiza el propósito de cada medicina y previene posibles negligencias médicas.'}
+                  {clinicalAudit?.overall_summary ||
+                    'Explica en lenguaje sencillo el propósito de cada medicina y revisa dosis y cruces.'}
                 </p>
               </div>
 
               {clinicalAudit && (
                 <div className="stack-sm" style={{ alignItems: 'flex-end', minInlineSize: '14rem' }}>
-                  <span
-                    className={`rag-score-pill ${
-                      clinicalAudit.overall_status === 'NEGLIGENCE_RISK_DETECTED'
-                        ? 'badge-danger'
-                        : clinicalAudit.overall_status === 'REVIEW_RECOMMENDED'
-                          ? 'badge-warn'
-                          : 'badge-ok'
-                    }`}
-                  >
-                    Índice Clínico: {clinicalAudit.safety_score}/100
+                  <span className={`rag-score-pill badge-${scoreTone}`}>
+                    Puntaje de seguridad: {safetyScore}/100
                   </span>
                   <progress
-                    className="tomasita-progress"
+                    className={`tomasita-progress progress-${scoreTone}`}
                     max={100}
-                    value={clinicalAudit.safety_score}
-                    aria-label="Índice de seguridad clínica RAG"
+                    value={safetyScore}
+                    aria-label="Puntaje de seguridad del tratamiento"
                   />
                   <span className="field-hint">
-                    Edad evaluada: {clinicalAudit.rag_metadata.patient_age_evaluated} años ·{' '}
-                    {clinicalAudit.rag_metadata.documents_indexed} guías
+                    Edad evaluada: {clinicalAudit.rag_metadata.patient_age_evaluated} años · {totalAlertsCount}{' '}
+                    alerta{totalAlertsCount === 1 ? '' : 's'}
                   </span>
                 </div>
               )}
@@ -971,8 +1139,9 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
 
             {clinicalAudit && (
               <div className="row-wrap" style={{ gap: '0.5rem' }}>
-                <span className="badge">Base S3: {clinicalAudit.rag_metadata.corpus_source}</span>
-                <span className="badge">Motor: {clinicalAudit.rag_metadata.retrieval_engine}</span>
+                <span className="badge">
+                  Base de referencia: {clinicalAudit.rag_metadata.corpus_label || 'Guías clínicas geriátricas'}
+                </span>
                 {clinicalAudit.rag_metadata.standards.map((std) => (
                   <span key={std} className="rag-source-chip">
                     {std}
@@ -982,11 +1151,11 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
             )}
           </section>
 
-          {/* Unified Clinical Findings + Multi-Doctor Interactions */}
+          {/* Hallazgos unificados de seguridad */}
           {clinicalAudit && (clinicalAudit.findings.length > 0 || dashboard.interaction_alerts.length > 0) && (
             <section className="card stack-md" aria-labelledby="rag-findings-heading">
               <h3 id="rag-findings-heading" style={{ margin: 0 }}>
-                Alertas Clínicas y Prevención de Negligencias ({clinicalAudit.findings.length + dashboard.interaction_alerts.length})
+                Alertas detectadas ({totalAlertsCount})
               </h3>
               <div className="stack-sm">
                 {clinicalAudit.findings.map((finding) => (
@@ -998,15 +1167,20 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                     <div className="stack-sm" style={{ flex: 1 }}>
                       <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
                         <strong>
-                          [{finding.severity}] {finding.title}
+                          {finding.severity === 'CRITICAL'
+                            ? 'Riesgo crítico — '
+                            : finding.severity === 'HIGH'
+                              ? 'Riesgo alto — '
+                              : 'Precaución — '}
+                          {finding.title}
                         </strong>
-                        <span className="rag-source-chip">Cita: {finding.citation_id}</span>
+                        <span className="rag-source-chip">Guía {finding.citation_id}</span>
                       </div>
                       <p style={{ margin: 0 }}>{finding.explanation}</p>
                       <p style={{ margin: 0 }}>
-                        <strong>Recomendación práctica:</strong> {finding.recommended_action}
+                        <strong>Qué hacer:</strong> {finding.recommended_action}
                       </p>
-                      <span className="field-hint">Respaldo clínico: {finding.source_citation}</span>
+                      <span className="field-hint">Fuente médica: {finding.source_citation}</span>
                     </div>
                   </div>
                 ))}
@@ -1016,9 +1190,9 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                     <AlertTriangle size={20} aria-hidden="true" style={{ flexShrink: 0, marginTop: '0.15rem' }} />
                     <div className="stack-sm" style={{ flex: 1 }}>
                       <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-                        <strong>[CRUCE ENTRE MÉDICOS] {alert.title}</strong>
+                        <strong>Cruce entre especialidades — {alert.title}</strong>
                         <span className="rag-source-chip">
-                          {alert.specialty_a} × {alert.specialty_b}
+                          {alert.specialty_a || 'Receta 1'} × {alert.specialty_b || 'Receta 2'}
                         </span>
                       </div>
                       <p style={{ margin: 0 }}>{alert.easy_explanation}</p>
@@ -1035,14 +1209,14 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
             </section>
           )}
 
-          {/* Per-Medication Treatment Purpose & Geriatric Dose Ceiling */}
+          {/* Propósito de cada tratamiento */}
           <section className="card stack-md" aria-labelledby="rag-purpose-heading">
             <h3 id="rag-purpose-heading" style={{ margin: 0 }}>
-              Guía de Tratamientos: Propósito en Lectura Fácil y Dosis Segura
+              Guía clara por medicamento y dosis máxima en adulto mayor
             </h3>
             {!clinicalAudit || clinicalAudit.medication_audits.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
-                Carga al menos una receta para explicar para qué sirve cada medicamento y auditar sus dosis.
+                Cargue al menos una receta para explicar para qué sirve cada medicina y revisar sus dosis.
               </p>
             ) : (
               <div className="grid-2">
@@ -1064,14 +1238,14 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                         }`}
                       >
                         {item.validation_status === 'NEGLIGENCE_ALERT'
-                          ? '🛑 Posible negligencia / sobredosis'
+                          ? '🛑 Riesgo alto — revisar con médico'
                           : item.validation_status === 'CAUTION'
-                            ? '⚠ Revisar con médico'
-                            : '✔ Dosis y uso válidos'}
+                            ? '⚠ Consultar con médico'
+                            : '✔ Dosis dentro de rango'}
                       </span>
                     </div>
                     <span className="field-hint">
-                      {item.therapeutic_class} · Indicado por {item.specialty}
+                      {item.therapeutic_class} · {item.specialty || 'Sin especialidad'}
                     </span>
                     <div className="rag-purpose-box">
                       <strong>¿Para qué sirve?</strong>
@@ -1079,8 +1253,8 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                         {item.purpose_easy_read}
                       </p>
                     </div>
-                    <p style={{ margin: 0, fontSize: '0.94rem' }}>
-                      <strong>Dosis estimada vs tope geriátrico:</strong>{' '}
+                    <p style={{ margin: 0 }}>
+                      <strong>Dosis diaria estimada:</strong>{' '}
                       {item.estimated_daily_dose_mg != null ? `${item.estimated_daily_dose_mg} mg/día` : 'Según pauta'}
                       {item.recommended_max_elderly_mg != null
                         ? ` (máx. ≥65 años: ${item.recommended_max_elderly_mg} mg/día)`
@@ -1090,7 +1264,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                       {item.validation_summary}
                     </p>
                     <span className="field-hint">
-                      Fuente: [{item.citation_id}] {item.source_citation}
+                      Fuente: {item.source_citation} ({item.citation_id})
                     </span>
                   </article>
                 ))}
@@ -1098,14 +1272,14 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
             )}
           </section>
 
-          {/* Interactive Grounded RAG Q&A */}
+          {/* Preguntas rápidas y dosis olvidadas */}
           <section className="card stack-md no-print" aria-labelledby="rag-ask-heading">
             <h3 id="rag-ask-heading" style={{ margin: 0 }}>
-              Consulta al Guardián RAG Clínico sobre estas Recetas
+              Pregunte sobre este tratamiento (incluyendo dosis olvidadas)
             </h3>
 
             <div className="row-wrap">
-              {RAG_QUICK_QUESTIONS.map((q) => (
+              {QUICK_QUESTIONS.map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -1127,20 +1301,20 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
               className="row-wrap"
             >
               <label htmlFor="rag-question-input" className="visually-hidden">
-                Pregunta clínica sobre este tratamiento
+                Escriba su pregunta sobre los medicamentos
               </label>
               <input
                 id="rag-question-input"
                 type="text"
                 className="field-input"
                 style={{ flex: 1, minInlineSize: '16rem' }}
-                placeholder="Ej: ¿Para qué sirve el Losartán y es seguro tomar Ibuprofeno 800 mg?"
+                placeholder="Ej: Mi mamá se olvidó la pastilla de la presión, ¿se la doy ahora?"
                 value={ragQuestion}
                 onChange={(e) => setRagQuestion(e.target.value)}
               />
               <button type="submit" className="btn btn-primary" disabled={busy || !ragQuestion.trim()}>
                 <Send size={17} aria-hidden="true" />
-                <span>Consultar RAG</span>
+                <span>Preguntar</span>
               </button>
             </form>
 
@@ -1155,10 +1329,9 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                     onClick={() => void onSpeakText(ragRes.answer.slice(0, 620))}
                   >
                     <Volume2 size={16} aria-hidden="true" />
-                    <span>Escuchar respuesta (Polly)</span>
+                    <span>Escuchar respuesta</span>
                   </button>
                 </div>
-                <span className="field-hint">Motor: {ragRes.rag_engine}</span>
                 <div style={{ whiteSpace: 'pre-line', lineHeight: 1.6 }} className="easy-read-copy">
                   {ragRes.answer}
                 </div>
@@ -1174,30 +1347,29 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
           </section>
         </div>
 
-        {/* TAB 3: Autonomous Calls & Daily Schedule */}
+        {/* PESTAÑA 3: Tomas y llamadas */}
         <div
           id="panel-schedule"
           role="tabpanel"
           aria-labelledby="tab-schedule"
           hidden={activeTab !== 'schedule'}
-          className="stack-md"
+          className="stack-md no-print"
           style={{ marginTop: '1.1rem' }}
         >
           <section className="card stack-md" aria-labelledby="schedule-heading">
             <div className="page-title-row">
               <div>
                 <h2 id="schedule-heading" style={{ margin: 0 }}>
-                  Tomas del Día y Llamada Autónoma (EventBridge + Step Functions)
+                  Tomas del día y recordatorios automáticos
                 </h2>
                 <p className="field-hint easy-read-copy" style={{ margin: '0.3rem 0 0' }}>
-                  Confirma una toma con 1 clic sin voz obligatoria, reprograma horarios en EventBridge Scheduler o
-                  dispara una llamada autónoma con escalamiento a Amazon SNS.
+                  Confirme una toma en nombre del familiar, cambie horarios o pruebe una llamada de recordatorio.
                 </p>
               </div>
 
               <div className="field-group no-print">
                 <label htmlFor="wait-seconds-select" className="field-label">
-                  Ventana antes de avisar a familia:
+                  Espera antes de avisar al familiar:
                 </label>
                 <select
                   id="wait-seconds-select"
@@ -1216,23 +1388,25 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                     });
                   }}
                 >
-                  <option value={15}>15 segundos (Demo ultra rápida)</option>
-                  <option value={25}>25 segundos (Demo recomendada)</option>
-                  <option value={45}>45 segundos (Demo cómoda)</option>
-                  <option value={900}>15 minutos (Uso real)</option>
+                  <option value={15}>15 segundos (prueba rápida)</option>
+                  <option value={25}>25 segundos (prueba recomendada)</option>
+                  <option value={45}>45 segundos (prueba cómoda)</option>
+                  <option value={900}>15 minutos (uso real)</option>
                 </select>
               </div>
             </div>
 
             {dashboard.doses.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
-                Carga al menos una receta o agrega un medicamento para ver las tomas programadas.
+                Cargue al menos una receta o agregue un medicamento para ver las tomas del día.
               </p>
             ) : (
               <div className="grid-2">
                 {dashboard.doses.map((dose) => {
-                  const badge = statusLabel(dose.status);
+                  const badge = doseStatusLabel(dose.status);
                   const draftTime = timeDrafts[dose.dose_id] ?? dose.scheduled_time;
+                  const isAsNeeded = Boolean(dose.as_needed) || dose.status === 'AS_NEEDED';
+                  const isOnHold = dose.status === 'ON_HOLD';
                   return (
                     <article
                       key={dose.dose_id}
@@ -1240,7 +1414,9 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                       style={{ boxShadow: 'none', background: 'var(--bg-patient)' }}
                     >
                       <div className="row-wrap" style={{ justifyContent: 'space-between' }}>
-                        <span className="badge">{dose.scheduled_time} hrs</span>
+                        <span className="badge">
+                          {isAsNeeded ? 'Solo si hay dolor (a demanda)' : formatHumanTime(dose.scheduled_time)}
+                        </span>
                         <span className={`badge ${badge.badgeClass}`}>{badge.text}</span>
                       </div>
                       <h3 style={{ margin: 0 }}>{dose.medication_name}</h3>
@@ -1252,38 +1428,56 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                           </span>
                         </span>
                       </div>
+                      {dose.status === 'CONFIRMED' && (
+                        <p className="field-hint" style={{ margin: 0 }}>
+                          Anotada por {dose.confirmed_by || 'Familiar'}
+                          {dose.confirmed_at ? ` · ${formatDateTime(dose.confirmed_at)}` : ''}
+                        </p>
+                      )}
                       {dose.confirmation_transcript && (
                         <p className="field-hint" style={{ margin: 0 }}>
-                          Confirmación por voz: &ldquo;{dose.confirmation_transcript}&rdquo;
+                          Confirmación hablada: &ldquo;{dose.confirmation_transcript}&rdquo;
                         </p>
                       )}
 
-                      <div className="row-wrap no-print" style={{ gap: '0.45rem' }}>
-                        <label htmlFor={`reschedule-${dose.dose_id}`} className="field-hint" style={{ fontWeight: 700 }}>
-                          Hora:
-                        </label>
-                        <input
-                          id={`reschedule-${dose.dose_id}`}
-                          type="time"
-                          className="field-input"
-                          style={{ width: 'auto', minBlockSize: '2.4rem', padding: '0.3rem 0.6rem' }}
-                          value={draftTime}
-                          onChange={(e) =>
-                            setTimeDrafts((prev) => ({ ...prev, [dose.dose_id]: e.target.value }))
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-compact"
-                          disabled={busy || draftTime === dose.scheduled_time || !draftTime}
-                          onClick={() => void onRescheduleDose(dose.dose_id, draftTime)}
-                        >
-                          Guardar hora
-                        </button>
-                      </div>
+                      {!isAsNeeded && !isOnHold && (
+                        <div className="row-wrap no-print" style={{ gap: '0.45rem' }}>
+                          <label htmlFor={`reschedule-${dose.dose_id}`} className="field-hint" style={{ fontWeight: 700 }}>
+                            Cambiar hora:
+                          </label>
+                          <input
+                            id={`reschedule-${dose.dose_id}`}
+                            type="time"
+                            className="field-input"
+                            style={{ width: 'auto' }}
+                            value={draftTime}
+                            onChange={(e) =>
+                              setTimeDrafts((prev) => ({ ...prev, [dose.dose_id]: e.target.value }))
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busy || draftTime === dose.scheduled_time || !draftTime}
+                            onClick={() => void onRescheduleDose(dose.dose_id, draftTime)}
+                          >
+                            Guardar hora
+                          </button>
+                        </div>
+                      )}
 
                       <div className="row-wrap no-print" style={{ marginTop: '0.25rem' }}>
-                        {dose.status !== 'CONFIRMED' && (
+                        {dose.status === 'CONFIRMED' ? (
+                          <button
+                            type="button"
+                            className="btn btn-compact"
+                            disabled={busy}
+                            onClick={() => void onUndoConfirmDose(dose.dose_id)}
+                          >
+                            <RotateCcw size={16} aria-hidden="true" />
+                            <span>Deshacer confirmación</span>
+                          </button>
+                        ) : !isOnHold ? (
                           <button
                             type="button"
                             className="btn btn-success btn-compact"
@@ -1291,18 +1485,22 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                             onClick={() => void onConfirmDose(dose.dose_id)}
                           >
                             <CheckCircle2 size={16} aria-hidden="true" />
-                            <span>Confirmar toma</span>
+                            <span>{isAsNeeded ? 'Anotar toma por dolor' : 'Confirmar toma'}</span>
+                          </button>
+                        ) : null}
+
+                        {!isAsNeeded && !isOnHold && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-compact"
+                            disabled={busy}
+                            onClick={() => void onTriggerCall(dose.dose_id, waitSeconds)}
+                          >
+                            <PhoneCall size={16} aria-hidden="true" />
+                            <span>Probar llamada</span>
                           </button>
                         )}
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-compact"
-                          disabled={busy}
-                          onClick={() => void onTriggerCall(dose.dose_id, waitSeconds)}
-                        >
-                          <PhoneCall size={16} aria-hidden="true" />
-                          <span>Llamar ({waitSeconds}s)</span>
-                        </button>
+
                         <button
                           type="button"
                           className="btn btn-compact"
@@ -1321,7 +1519,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
           </section>
         </div>
 
-        {/* TAB 4: Verification History with Real Photos & Printable Medical Report */}
+        {/* PESTAÑA 4: Historial con fotos y Reporte médico */}
         <div
           id="panel-history"
           role="tabpanel"
@@ -1330,10 +1528,10 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
           className="stack-md"
           style={{ marginTop: '1.1rem' }}
         >
-          <section className="card stack-md" aria-labelledby="verifications-history-heading">
+          <section className="card stack-md no-print" aria-labelledby="verifications-history-heading">
             <div className="page-title-row" style={{ alignItems: 'center' }}>
               <h2 id="verifications-history-heading" style={{ margin: 0 }}>
-                Historial Visual de Verificaciones con Cámara ({dashboard.verifications.length})
+                Historial visual de cajas verificadas ({orderedVerifications.length})
               </h2>
               <button
                 type="button"
@@ -1345,13 +1543,13 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                 <span>Nueva verificación con foto</span>
               </button>
             </div>
-            {dashboard.verifications.length === 0 ? (
+            {orderedVerifications.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
-                Aún no se han realizado verificaciones visuales. Prueba &ldquo;Verificar caja con cámara&rdquo;.
+                Aún no hay verificaciones con cámara. Pruebe &ldquo;Verificar caja con cámara&rdquo;.
               </p>
             ) : (
               <ol className="patient-timeline">
-                {dashboard.verifications.map((v) => (
+                {orderedVerifications.map((v) => (
                   <li key={v.verification_id} className="timeline-item" style={{ alignItems: 'flex-start' }}>
                     <div style={{ display: 'flex', gap: '0.85rem', alignItems: 'flex-start', flex: 1 }}>
                       {v.image_url && (
@@ -1376,8 +1574,10 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                             {v.verdict === 'MATCH'
                               ? '✔ Correcta'
                               : v.verdict === 'MISMATCH'
-                                ? '✖ Caja equivocada'
-                                : '⚠ Pastilla suelta / No verificable'}
+                                ? '✖ Caja o dosis equivocada'
+                                : v.verdict === 'DOSE_UNCONFIRMED'
+                                  ? '⚠ Dosis no confirmada'
+                                  : '⚠ Pastilla suelta / No verificable'}
                           </span>
                           <strong>
                             Esperado: {v.expected_medication} → Detectado: {v.detected_medication}
@@ -1386,9 +1586,7 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
                         <p className="field-hint easy-read-copy" style={{ margin: 0 }}>
                           {v.easy_read_message} (Confianza: {Math.round(v.confidence * 100)}%)
                         </p>
-                        <span className="field-hint">
-                          Objeto S3: {v.s3_key}
-                        </span>
+                        <span className="field-hint">Tomada el {formatDateTime(v.created_at)}</span>
                       </div>
                     </div>
                   </li>
@@ -1397,35 +1595,46 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
             )}
           </section>
 
-          <section className="card stack-md" aria-labelledby="rx-gallery-heading">
+          <section className="card stack-md no-print" aria-labelledby="rx-gallery-heading">
             <h2 id="rx-gallery-heading" style={{ margin: 0 }}>
-              Archivo Fotográfico de Recetas ({dashboard.prescriptions.length})
+              Archivo de recetas ({orderedPrescriptions.length})
             </h2>
-            {dashboard.prescriptions.length === 0 ? (
+            {orderedPrescriptions.length === 0 ? (
               <p className="field-hint" style={{ margin: 0 }}>
                 Aún no hay recetas archivadas.
               </p>
             ) : (
               <div className="grid-2">
-                {dashboard.prescriptions.map((rx) => (
+                {orderedPrescriptions.map((rx) => (
                   <article
                     key={rx.prescription_id}
                     className="card stack-sm"
-                    style={{ boxShadow: 'none', background: 'var(--bg-patient)', display: 'flex', flexDirection: 'row', gap: '0.85rem', alignItems: 'flex-start' }}
+                    style={{
+                      boxShadow: 'none',
+                      background: 'var(--bg-patient)',
+                      display: 'flex',
+                      flexDirection: 'row',
+                      gap: '0.85rem',
+                      alignItems: 'flex-start',
+                    }}
                   >
                     {rx.image_url && (
                       <img
                         src={rx.image_url}
-                        alt={`Receta ${rx.specialty}`}
+                        alt={`Receta ${rx.specialty || 'médica'}`}
                         className="history-thumb"
                         style={{ height: '6.5rem' }}
                         decoding="async"
                       />
                     )}
                     <div className="stack-sm" style={{ gap: '0.25rem', flex: 1 }}>
-                      <strong>{rx.specialty}</strong>
-                      <span className="field-hint">{rx.doctor_name} · {rx.issued_date}</span>
-                      <p className="easy-read-copy" style={{ margin: 0 }}>{rx.easy_read_summary}</p>
+                      <strong>{rx.specialty || 'Receta médica'}</strong>
+                      <span className="field-hint">
+                        {rx.doctor_name} · {formatDateTime(rx.created_at)}
+                      </span>
+                      <p className="easy-read-copy" style={{ margin: 0 }}>
+                        {rx.easy_read_summary}
+                      </p>
                     </div>
                   </article>
                 ))}
@@ -1433,380 +1642,42 @@ export const CaregiverView: React.FC<CaregiverViewProps> = ({
             )}
           </section>
 
-          <section className="card stack-md" aria-labelledby="report-heading">
-            <div className="page-title-row" style={{ alignItems: 'center' }}>
-              <div>
-                <h2 id="report-heading" style={{ margin: 0 }}>
-                  Reporte Clínico para Consulta Médica
-                </h2>
-                <p className="field-hint easy-read-copy" style={{ margin: '0.25rem 0 0' }}>
-                  Imprime o guarda en PDF la lista consolidada de medicamentos, auditoría RAG y adherencia del día.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="btn btn-primary no-print"
-                onClick={() => window.print()}
-              >
-                <Printer size={18} aria-hidden="true" />
-                <span>Imprimir / Guardar PDF médico</span>
-              </button>
-            </div>
-
-            <div className="grid-2">
-              <div className="card stack-sm" style={{ boxShadow: 'none', background: 'var(--bg-patient)' }}>
-                <h3 style={{ margin: 0 }}>Resumen de Adherencia</h3>
-                <p style={{ margin: 0 }}>
-                  <strong>Paciente:</strong> {dashboard.patient.patient_name}
-                </p>
-                <p style={{ margin: 0 }}>
-                  <strong>Tomas confirmadas:</strong> {dashboard.summary.confirmed_doses} de{' '}
-                  {dashboard.summary.total_doses}
-                </p>
-                <p style={{ margin: 0 }}>
-                  <strong>Escalamientos / Ayuda:</strong> {dashboard.summary.escalated_doses}
-                </p>
-                <p style={{ margin: 0 }}>
-                  <strong>Alertas multi-receta activas:</strong> {dashboard.summary.total_interactions}
-                </p>
-                {clinicalAudit && (
-                  <p style={{ margin: 0 }}>
-                    <strong>Índice de Seguridad Clínica RAG:</strong> {clinicalAudit.safety_score}/100 (
-                    {clinicalAudit.critical_count} alerta(s) crítica(s))
-                  </p>
-                )}
-              </div>
-
-              <div className="card stack-sm" style={{ boxShadow: 'none', background: 'var(--bg-patient)' }}>
-                <h3 style={{ margin: 0 }}>Tratamientos Activos ({dashboard.medications.length})</h3>
-                {dashboard.medications.length === 0 ? (
-                  <p className="field-hint" style={{ margin: 0 }}>
-                    Sin medicamentos registrados.
-                  </p>
-                ) : (
-                  <ul style={{ margin: 0, paddingLeft: '1.2rem' }}>
-                    {dashboard.medications.map((m) => {
-                      const medAudit = auditByMedId.get(m.medication_id);
-                      return (
-                        <li key={m.medication_id}>
-                          <strong>{m.name}</strong> ({m.dosage}) — {m.schedule_times.join(', ')} · {m.specialty}
-                          {medAudit ? ` — Para qué sirve: ${medAudit.purpose_easy_read} [${medAudit.citation_id}]` : ''}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </div>
-            </div>
-          </section>
+          <DoctorSheet
+            dashboard={dashboard}
+            totalAlertsCount={totalAlertsCount}
+            criticalCount={criticalCount}
+            safetyScore={safetyScore}
+            recentQuestions={ragHistory.map((r) => r.question)}
+          />
         </div>
 
-        {/* TAB 5: AWS Architecture & Live Telemetry */}
+        {/* PESTAÑA 5: Arquitectura técnica en AWS */}
         <div
           id="panel-architecture"
           role="tabpanel"
           aria-labelledby="tab-architecture"
           hidden={activeTab !== 'architecture'}
+          className="no-print"
           style={{ marginTop: '1.1rem' }}
         >
           <ArchitecturePanel mode={dashboard.mode} telemetry={dashboard.telemetry} />
         </div>
       </div>
 
-      {/* Native <dialog> for Caregiver Settings */}
-      <dialog ref={settingsDialogRef} aria-labelledby="caregiver-settings-title">
-        <div className="dialog-body">
-          <div className="dialog-header">
-            <h1 id="caregiver-settings-title" className="dialog-title">
-              Configurar Paciente y Alertas SNS
-            </h1>
-            <button
-              type="button"
-              className="btn btn-compact"
-              aria-label="Cerrar configuración"
-              onClick={() => settingsDialogRef.current?.close()}
-            >
-              <X size={19} aria-hidden="true" />
-            </button>
-          </div>
-
-          <form onSubmit={handleSaveSettings} className="stack-md">
-            <div className="field-group">
-              <label htmlFor="cfg-patient-name" className="field-label">
-                Nombre de referencia (usar dato ficticio)
-              </label>
-              <input
-                id="cfg-patient-name"
-                type="text"
-                className="field-input"
-                value={patientName}
-                onChange={(e) => setPatientName(e.target.value)}
-                required
-              />
-            </div>
-
-            <div className="field-group">
-              <label htmlFor="cfg-patient-lang" className="field-label">
-                Idioma preferido del paciente (Amazon Translate + Polly)
-              </label>
-              <select
-                id="cfg-patient-lang"
-                className="field-input"
-                value={patientLanguage}
-                onChange={(e) => setPatientLanguage(e.target.value as PatientLanguage)}
-              >
-                <option value="es">Español (Voz Mia)</option>
-                <option value="en">English (Voz Joanna)</option>
-                <option value="pt">Português (Voz Camila)</option>
-                <option value="fr">Français (Voz Lea)</option>
-              </select>
-            </div>
-
-            <div className="field-group">
-              <label htmlFor="cfg-caregiver-name" className="field-label">
-                Nombre del cuidador / familiar
-              </label>
-              <input
-                id="cfg-caregiver-name"
-                type="text"
-                className="field-input"
-                value={caregiverName}
-                onChange={(e) => setCaregiverName(e.target.value)}
-                required
-              />
-            </div>
-
-            <div className="field-group">
-              <label htmlFor="cfg-caregiver-email" className="field-label">
-                Correo de aviso (solo prueba / sandbox SNS)
-              </label>
-              <input
-                id="cfg-caregiver-email"
-                type="email"
-                className="field-input"
-                value={caregiverEmail}
-                onChange={(e) => setCaregiverEmail(e.target.value)}
-              />
-            </div>
-
-            <div className="field-group">
-              <label htmlFor="cfg-caregiver-phone" className="field-label">
-                Teléfono E.164 (opcional para SMS Amazon SNS en vivo)
-              </label>
-              <span id="cfg-phone-hint" className="field-hint">
-                Usa +520000000000 para modo prueba sin envío SMS real.
-              </span>
-              <input
-                id="cfg-caregiver-phone"
-                type="tel"
-                aria-describedby="cfg-phone-hint"
-                className="field-input"
-                value={caregiverPhone}
-                onChange={(e) => setCaregiverPhone(e.target.value)}
-              />
-            </div>
-
-            <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn" onClick={() => settingsDialogRef.current?.close()}>
-                Cancelar
-              </button>
-              <button type="submit" className="btn btn-primary" disabled={busy}>
-                Guardar configuración
-              </button>
-            </div>
-          </form>
-        </div>
-      </dialog>
-
-      {/* Native <dialog> for Manual Medication Creation */}
-      <dialog ref={addMedDialogRef} aria-labelledby="add-med-title">
-        <div className="dialog-body">
-          <div className="dialog-header">
-            <h1 id="add-med-title" className="dialog-title">
-              Agregar medicamento manualmente
-            </h1>
-            <button
-              type="button"
-              className="btn btn-compact"
-              aria-label="Cerrar formulario de medicamento"
-              onClick={() => addMedDialogRef.current?.close()}
-            >
-              <X size={19} aria-hidden="true" />
-            </button>
-          </div>
-
-          <form onSubmit={handleCreateMedSubmit} className="stack-md">
-            <div className="grid-2">
-              <div className="field-group">
-                <label htmlFor="new-med-name" className="field-label">
-                  Nombre y concentración
-                </label>
-                <input
-                  id="new-med-name"
-                  type="text"
-                  className="field-input"
-                  placeholder="Ej: Omeprazol 20 mg"
-                  value={newMedName}
-                  onChange={(e) => setNewMedName(e.target.value)}
-                  required
-                  autoFocus
-                />
-              </div>
-
-              <div className="field-group">
-                <label htmlFor="new-med-dosage" className="field-label">
-                  Dosis por toma
-                </label>
-                <input
-                  id="new-med-dosage"
-                  type="text"
-                  className="field-input"
-                  placeholder="Ej: 1 cápsula"
-                  value={newMedDosage}
-                  onChange={(e) => setNewMedDosage(e.target.value)}
-                  required
-                />
-              </div>
-            </div>
-
-            <div className="grid-2">
-              <div className="field-group">
-                <label htmlFor="new-med-times" className="field-label">
-                  Horarios (separados por coma)
-                </label>
-                <input
-                  id="new-med-times"
-                  type="text"
-                  className="field-input"
-                  placeholder="07:30, 19:30"
-                  value={newMedTimes}
-                  onChange={(e) => setNewMedTimes(e.target.value)}
-                  required
-                />
-              </div>
-
-              <div className="field-group">
-                <label htmlFor="new-med-pack" className="field-label">
-                  Color / descripción de caja
-                </label>
-                <input
-                  id="new-med-pack"
-                  type="text"
-                  className="field-input"
-                  placeholder="Caja morada y blanca"
-                  value={newMedPackaging}
-                  onChange={(e) => setNewMedPackaging(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="grid-2">
-              <div className="field-group">
-                <label htmlFor="new-med-doctor" className="field-label">
-                  Médico
-                </label>
-                <input
-                  id="new-med-doctor"
-                  type="text"
-                  className="field-input"
-                  value={newMedDoctor}
-                  onChange={(e) => setNewMedDoctor(e.target.value)}
-                />
-              </div>
-
-              <div className="field-group">
-                <label htmlFor="new-med-spec" className="field-label">
-                  Especialidad
-                </label>
-                <input
-                  id="new-med-spec"
-                  type="text"
-                  className="field-input"
-                  value={newMedSpecialty}
-                  onChange={(e) => setNewMedSpecialty(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="field-group">
-              <label htmlFor="new-med-inst" className="field-label">
-                Instrucción en Lectura Fácil
-              </label>
-              <textarea
-                id="new-med-inst"
-                rows={2}
-                className="field-input"
-                placeholder="Ej: Toma 1 cápsula en ayunas antes del desayuno."
-                value={newMedInstructions}
-                onChange={(e) => setNewMedInstructions(e.target.value)}
-              />
-            </div>
-
-            <label className="row-wrap" htmlFor="new-med-food" style={{ cursor: 'pointer' }}>
-              <input
-                id="new-med-food"
-                type="checkbox"
-                checked={newMedFood}
-                onChange={(e) => setNewMedFood(e.target.checked)}
-              />
-              <span>Indicar tomar acompañada de alimentos</span>
-            </label>
-
-            <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn" onClick={() => addMedDialogRef.current?.close()}>
-                Cancelar
-              </button>
-              <button type="submit" className="btn btn-primary" disabled={busy}>
-                Guardar medicamento y programar
-              </button>
-            </div>
-          </form>
-        </div>
-      </dialog>
-
-      {/* Native <dialog> for Destructive Confirmation (autoFocus on safe Cancel action) */}
-      <dialog ref={deleteMedDialogRef} aria-labelledby="delete-med-title">
-        <div className="dialog-body">
-          <div className="dialog-header">
-            <h1 id="delete-med-title" className="dialog-title">
-              ¿Suspender este medicamento?
-            </h1>
-            <button
-              type="button"
-              className="btn btn-compact"
-              aria-label="Cerrar confirmación"
-              onClick={() => deleteMedDialogRef.current?.close()}
-            >
-              <X size={19} aria-hidden="true" />
-            </button>
-          </div>
-
-          <p className="easy-read-copy" style={{ margin: 0 }}>
-            Al suspender <strong>{pendingDeleteMed?.name}</strong>, se eliminarán sus tomas programadas en
-            EventBridge Scheduler y se recalcularán automáticamente las alertas de interacción y el análisis RAG.
-          </p>
-
-          <div className="row-wrap" style={{ justifyContent: 'flex-end' }}>
-            <button
-              type="button"
-              autoFocus
-              className="btn"
-              onClick={() => deleteMedDialogRef.current?.close()}
-            >
-              Cancelar
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={busy}
-              onClick={() => void handleConfirmDelete()}
-            >
-              <Trash2 size={18} aria-hidden="true" />
-              <span>Sí, suspender medicamento</span>
-            </button>
-          </div>
-        </div>
-      </dialog>
+      <CaregiverDialogs
+        patient={dashboard.patient}
+        busy={busy}
+        settingsDialogRef={settingsDialogRef}
+        onSaveSettings={onUpdateSettings}
+        addMedDialogRef={addMedDialogRef}
+        onCreateMedication={onCreateMedication}
+        deleteMedDialogRef={deleteMedDialogRef}
+        pendingDeleteMed={pendingDeleteMed}
+        onConfirmDelete={handleConfirmDelete}
+        reviewRxDialogRef={reviewRxDialogRef}
+        previewData={rxPreview}
+        onConfirmPreview={handleConfirmPreview}
+      />
     </div>
   );
 };

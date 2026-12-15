@@ -3,7 +3,9 @@ import type {
   DashboardData,
   PatientLanguage,
   PillVerificationResult,
+  PrescriptionPreviewResponse,
   PrescriptionSampleId,
+  PreviewMedicationDraft,
   RagAskResponse,
   TranslateDoseResponse,
   VoicePayload,
@@ -30,12 +32,26 @@ export function fetchDashboard(): Promise<DashboardData> {
   return requestJson<DashboardData>('/api/dashboard');
 }
 
+export function previewPrescription(payload: {
+  sample_id?: PrescriptionSampleId;
+  image_base64?: string;
+  filename?: string;
+  manual_text?: string;
+}): Promise<PrescriptionPreviewResponse> {
+  return requestJson<PrescriptionPreviewResponse>('/api/prescriptions/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export function analyzePrescription(payload: {
   sample_id?: PrescriptionSampleId;
   image_base64?: string;
   filename?: string;
   manual_text?: string;
-}): Promise<{ dashboard: DashboardData }> {
+  confirmed_review?: boolean;
+  medications_override?: PreviewMedicationDraft[];
+}): Promise<{ dashboard: DashboardData; unrecognized_items?: string[]; held_medications?: string[] }> {
   return requestJson('/api/prescriptions/analyze', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -55,11 +71,23 @@ export function triggerAutonomousCall(
 export function confirmDose(
   doseId: string,
   method: 'voice' | 'camera' | 'button',
-  transcript?: string,
+  options?: {
+    transcript?: string;
+    confirmed_by?: string;
+    client_minutes?: number;
+    allow_outside_window?: boolean;
+  },
 ): Promise<{ reply_text: string; voice: VoicePayload; dashboard: DashboardData }> {
   return requestJson(`/api/doses/${encodeURIComponent(doseId)}/confirm`, {
     method: 'POST',
-    body: JSON.stringify({ method, transcript }),
+    body: JSON.stringify({ method, ...(options || {}) }),
+  });
+}
+
+export function undoConfirmDose(doseId: string): Promise<{ dashboard: DashboardData }> {
+  return requestJson(`/api/doses/${encodeURIComponent(doseId)}/undo-confirm`, {
+    method: 'POST',
+    body: '{}',
   });
 }
 
@@ -119,8 +147,9 @@ export function createMedication(payload: {
   name: string;
   active_ingredient?: string;
   dosage: string;
-  schedule_times: string[];
-  packaging_description: string;
+  schedule_times?: string[];
+  as_needed?: boolean;
+  packaging_description?: string;
   doctor_name?: string;
   specialty?: string;
   instructions_easy?: string;
@@ -129,6 +158,22 @@ export function createMedication(payload: {
   return requestJson('/api/medications', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function approveMedication(
+  medicationId: string,
+  payload?: {
+    schedule_times?: string[];
+    packaging_description?: string;
+    doctor_name?: string;
+    specialty?: string;
+    as_needed?: boolean;
+  },
+): Promise<{ dashboard: DashboardData; scheduled_doses: number }> {
+  return requestJson(`/api/medications/${encodeURIComponent(medicationId)}/approve`, {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
   });
 }
 
