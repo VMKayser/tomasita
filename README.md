@@ -15,8 +15,7 @@
 ## Entregables del Hackathon
 
 - **Repositorio GitHub:** [`https://github.com/VMKayser/tomasita`](https://github.com/VMKayser/tomasita)
-- **Demo web pública en AWS (CloudFront HTTPS):** [`https://dad314wb1jxq5.cloudfront.net`](https://dad314wb1jxq5.cloudfront.net) *(Desplegado en región `us-east-2`)*
-- **Video de presentación (máx. 5:00 min):** *Pendiente de adjuntar enlace final*
+- **Demo web en AWS:** apagada desde diciembre de 2026 para no generar costos. Se puede volver a levantar con `scripts/deploy_aws.sh`. Abajo están las capturas.
 
 ---
 
@@ -234,7 +233,7 @@ AWS_PROFILE=cuidavoz AWS_REGION=us-east-2 ./scripts/check_aws_ready.sh
 # 2. Desplegar infraestructura en us-east-2 y publicar la web en CloudFront
 AWS_PROFILE=cuidavoz AWS_REGION=us-east-2 CAREGIVER_EMAIL="tu_correo@ejemplo.com" ./scripts/deploy_aws.sh
 ```
-Al finalizar, la terminal imprimirá tu **URL Pública HTTPS de CloudFront** (en este despliegue: [`https://dad314wb1jxq5.cloudfront.net`](https://dad314wb1jxq5.cloudfront.net)) lista para entregar en el hackathon y probar desde cualquier dispositivo.
+Al finalizar, la terminal imprimirá tu **URL Pública HTTPS de CloudFront** lista para entregar en el hackathon y probar desde cualquier dispositivo.
 
 ### Limpieza de recursos al finalizar
 ```bash
